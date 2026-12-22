@@ -1,2 +1,2 @@
 # Uniquement pour la comparaison GPU/processeur (tests/cmp.py)
-playwright==1.65.3
+playwright==1.66.1
