@@ -51,29 +51,32 @@ class Solver {
     this.nx = nx; this.ny = ny;
     const N = nx * ny; this.N = N;
     this.dx = cfg.L / nx;
-    this.f0 = new Float32Array(9 * N); this.f1 = new Float32Array(9 * N);
-    this.g0 = new Float32Array(5 * N); this.g1 = new Float32Array(5 * N);
-    this.rho = new Float32Array(N).fill(1);
-    this.ux = new Float32Array(N); this.uy = new Float32Array(N);
-    this.T = new Float32Array(N).fill(cfg.Tamb);    // température réelle (affichage)
-    this.th = new Float32Array(N);                   // θ = T - Tamb (calcul)
+    this.f0 = this.alloc(Float32Array, 9 * N); this.f1 = this.alloc(Float32Array, 9 * N);
+    this.g0 = this.alloc(Float32Array, 5 * N); this.g1 = this.alloc(Float32Array, 5 * N);
+    this.rho = this.alloc(Float32Array, N).fill(1);
+    this.ux = this.alloc(Float32Array, N); this.uy = this.alloc(Float32Array, N);
+    this.T = this.alloc(Float32Array, N).fill(cfg.Tamb);    // température réelle (affichage)
+    this.th = this.alloc(Float32Array, N);                   // θ = T - Tamb (calcul)
     this.type = new Uint8Array(N);                   // 0 fluide, 1 solide adiabatique, 2 solide à T imposée
-    this.Tw = new Float32Array(N);                   // θ de paroi
-    this.nb = new Int32Array(9 * N);
-    this.sponge = new Float32Array(N);
-    this.drag = new Float32Array(N);
-    this.hk = new Float32Array(N);
-    this.hT = new Float32Array(N);                   // θ batterie
-    this.hq = new Float32Array(N);
-    this.zone = new Int32Array(N).fill(-1);
-    this.fan = new Int32Array(N).fill(-1);
-    this.wall = new Int32Array(N).fill(-1);          // indice de la paroi à T imposée (bilan de puissance)
+    this.Tw = this.alloc(Float32Array, N);                   // θ de paroi
+    this.nb = this.alloc(Int32Array, 9 * N);
+    this.sponge = this.alloc(Float32Array, N);
+    this.drag = this.alloc(Float32Array, N);
+    this.hk = this.alloc(Float32Array, N);
+    this.hT = this.alloc(Float32Array, N);                   // θ batterie
+    this.hq = this.alloc(Float32Array, N);
+    this.zone = this.alloc(Int32Array, N).fill(-1);
+    this.fan = this.alloc(Int32Array, N).fill(-1);
+    this.wall = this.alloc(Int32Array, N).fill(-1);          // indice de la paroi à T imposée (bilan de puissance)
     this.reset = new Uint32Array(N);                 // cellules à réinitialiser (GPU)
     this.step = 0;
     this.fans = []; this.exch = []; this.walls = [];
     this.setScales(comps);
     this.setComponents(comps);
   }
+
+  // redéfini par WasmSolver, qui place les tableaux dans la mémoire WebAssembly
+  alloc(Type, n) { return new Type(n); }
 
   setScales(comps) {
     const cfg = this.cfg, fl = this.fl, dx = this.dx;
@@ -238,7 +241,6 @@ class Solver {
     const tau0 = this.tau0, taug0 = this.taug0, condW = this.condW, gb = this.gb, gb2 = this.gb2;
     const Cs2x = 18 * Math.SQRT2 * CS * CS;
     const fans = this.fans, exch = this.exch, walls = this.walls;
-    const ramp = this.ramp();
     const nf = fans.length, ne = exch.length, nw = walls.length;
     const fanF = new Float64Array(nf), fdx = new Float64Array(nf), fdy = new Float64Array(nf);
     for (let q = 0; q < nf; q++) { fanF[q] = fans[q].F; fdx[q] = fans[q].dx; fdy[q] = fans[q].dy; }
@@ -354,21 +356,27 @@ class Solver {
       }
       rhoA[idx] = rho; uxA[idx] = ux; uyA[idx] = uy; thA[idx] = th + src;
     }
-    this.f0 = fB; this.f1 = fA; this.g0 = gB; this.g1 = gA;
+    this.endStep(fanAcc, exAcc, exT, wAcc);
+  }
+
+  // fin de pas : échange des tampons, régulation des ventilateurs, bilans lissés
+  endStep(fanAcc, exAcc, exT, wAcc) {
+    const { fans, exch, walls } = this, ramp = this.ramp();
+    [this.f0, this.f1] = [this.f1, this.f0]; [this.g0, this.g1] = [this.g1, this.g0];
     this.step++;
-    for (let q = 0; q < nf; q++) {
+    for (let q = 0; q < fans.length; q++) {
       const fn = fans[q];
       fn.meas = fanAcc[q] / Math.max(1, fn.n);
       const target = ramp * this.fanTargetLat(fn);
       fn.F = Math.max(-0.02, Math.min(0.02, fn.F + this.fanKi(fn) * (target - fn.meas)));
     }
     const kP = this.powerScale();
-    for (let z = 0; z < ne; z++) {
+    for (let z = 0; z < exch.length; z++) {
       const e = exch[z];
       e.P = e.P * 0.98 + exAcc[z] * kP * 0.02;
       e.Tm = exT[z] / Math.max(1, e.n) + this.cfg.Tamb;
     }
-    for (let w = 0; w < nw; w++) walls[w].P = walls[w].P * 0.98 + wAcc[w] * kP * 0.02;
+    for (let w = 0; w < walls.length; w++) walls[w].P = walls[w].P * 0.98 + wAcc[w] * kP * 0.02;
   }
 
   // W par unité de θ cumulée sur les cellules en un pas
@@ -383,4 +391,4 @@ class Solver {
   simTime() { return this.step * this.dt; }
 }
 
-if (typeof module !== 'undefined') module.exports = { Solver, FLUIDS, DIRS, MAXF, MAXE, MAXW };
+if (typeof module !== 'undefined') module.exports = { Solver, FLUIDS, DIRS, MAXF, MAXE, MAXW, CX, CY, CS, PRT, PE_CELL, ST_WALL, S_E, S_EPS };

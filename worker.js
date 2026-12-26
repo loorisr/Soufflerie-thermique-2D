@@ -1,11 +1,11 @@
 // ===== Solveur processeur dans un Web Worker (même interface que GpuSolver) =====
 // Le calcul tourne en tâche de fond : l'affichage reste fluide et le processeur calcule sans attendre l'écran.
 
-// Exécuté dans le worker, à la suite de solver.js.
+// Exécuté dans le worker, à la suite de solver.js, de wasm.js et du noyau (KERNEL).
 function workerMain() {
   let s = null, gen = 0;
   self.onmessage = ({ data: m }) => {
-    if (m.cmd === 'init') { s = new Solver(m.cfg, m.comps); self.postMessage({ ready: true }); }
+    if (m.cmd === 'init') { s = fastestSolver(m.cfg, m.comps, KERNEL); self.postMessage({ ready: true, wasm: !!s.wasm }); }
     else if (m.cmd === 'set') { gen = m.gen; s.setComponents(m.comps); }
     else if (m.cmd === 'run') {
       s.run(m.n);
@@ -22,7 +22,7 @@ function workerMain() {
 }
 
 class WorkerSolver extends Solver {
-  // source : texte de solver.js
+  // source : texte du script « solver-src » de la page
   static create(cfg, comps, source) {
     const s = new WorkerSolver(cfg, comps);
     s.gen = 0; s.lost = false; s.resolve = null; s.recycled = null;
@@ -31,7 +31,7 @@ class WorkerSolver extends Solver {
       const w = new Worker(url);
       s.w = w;
       w.onmessage = ({ data }) => {
-        if (data.ready) { URL.revokeObjectURL(url); resolve(s); } else s.receive(data);
+        if (data.ready) { URL.revokeObjectURL(url); s.wasm = data.wasm; resolve(s); } else s.receive(data);
       };
       w.onerror = (e) => { s.lost = true; w.terminate(); reject(new Error(e.message || 'Web Worker indisponible')); s.settle(false); };
       w.postMessage({ cmd: 'init', cfg, comps });
@@ -71,7 +71,9 @@ class WorkerSolver extends Solver {
 }
 
 // Repli si les Web Workers sont interdits : calcul par petits lots sur le fil principal.
-class MainThreadSolver extends Solver {
-  async runAsync(n) { this.run(n); await new Promise(r => setTimeout(r)); return true; }
-  destroy() { this.destroyed = true; }
+function mainThreadSolver(cfg, comps) {
+  const s = fastestSolver(cfg, comps, KERNEL);
+  s.runAsync = async (n) => { s.run(n); await new Promise(r => setTimeout(r)); return true; };
+  s.destroy = () => { s.destroyed = true; };
+  return s;
 }

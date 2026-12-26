@@ -235,6 +235,8 @@ h3 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
 <div class="toast" id="toast" role="status"></div>
 <script id="solver-src">
 /*SOLVER*/
+/*WASM*/
+const KERNEL = Uint8Array.from(atob('/*NOYAU*/'), c => c.charCodeAt(0));
 </script>
 <script>
 /*GPU*/
@@ -482,7 +484,7 @@ async function createCpu() {
     try { return await WorkerSolver.create(cfg, comps, $('solver-src').textContent); }
     catch (e) { workerOk = false; }
   }
-  return new MainThreadSolver(cfg, comps);
+  return mainThreadSolver(cfg, comps);
 }
 // Renvoie false si une reconstruction plus récente a pris le relais.
 async function rebuild() {
@@ -1158,7 +1160,7 @@ function updateNumInfo() {
     <dt>Vitesse de référence</dt><dd>${nf(s.Uref, 2)} m/s</dd>
     <dt>Viscosité physique</dt><dd>${fl.nu.toExponential(2)} m²/s</dd>
     <dt>Viscosité de base du calcul</dt><dd>${s.nuEff.toExponential(2)} m²/s</dd>
-    <dt>Moteur</dt><dd>${engine === 'gpu' ? 'GPU (WebGPU)' : solver instanceof WorkerSolver ? 'Processeur (tâche de fond)' : 'Processeur'}</dd>
+    <dt>Moteur</dt><dd>${engine === 'gpu' ? 'GPU (WebGPU)' : `Processeur (${s.wasm ? 'WebAssembly' : 'JavaScript'}${s instanceof WorkerSolver ? ', tâche de fond' : ''})`}</dd>
     <dt>Écoulement</dt><dd>MRT D2Q9 + LES</dd>
     <dt>Thermique</dt><dd>D2Q5, Péclet de maille ≤ 6</dd>`;
 }

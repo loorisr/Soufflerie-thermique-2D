@@ -83,12 +83,19 @@ async def cpu_grid(app):
     await app.preset('cheminee')
     await app.wait_status('grille 160×320')
     assert 'Processeur' in await app.status()
-    assert 'tâche de fond' in await app.page.text_content('#numinfo')
+    assert 'Processeur (WebAssembly, tâche de fond)' in await app.page.text_content('#numinfo')
 
 
 @ui_test('sans Web Worker, le calcul tourne sur le fil principal', init='delete window.Worker;')
 async def no_worker(app):
-    assert 'tâche de fond' not in await app.page.text_content('#numinfo')
+    assert 'Processeur (WebAssembly)' in await app.page.text_content('#numinfo')
+    await app.page.click('#run')
+    await app.wait_time(0.02)
+
+
+@ui_test('sans WebAssembly SIMD, le calcul se fait en JavaScript', init='delete window.Worker; WebAssembly.validate = () => false;')
+async def no_wasm(app):
+    assert 'Processeur (JavaScript)' in await app.page.text_content('#numinfo')
     await app.page.click('#run')
     await app.wait_time(0.02)
 

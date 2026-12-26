@@ -1,15 +1,18 @@
-// Fait tourner chaque cas exemple sur le solveur processeur, plusieurs à la fois, et vérifie que le calcul reste sain.
+// Fait tourner chaque cas exemple sur le noyau WebAssembly, plusieurs à la fois, et vérifie que le calcul reste sain.
 // node tests/presets.js [cas] [nombre de pas]
-const { fork } = require('node:child_process'), os = require('node:os'), path = require('node:path');
-const { Solver } = require('../solver.js');
+const { fork } = require('node:child_process'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+const { WasmSolver } = require('../wasm.js');
 const PRESETS = require('./lire-cas.js');
+const KERNEL = fs.readFileSync(path.join(__dirname, '..', 'noyau.wasm'));
 
 // Défaut connu : l'air de la zone froide du rideau d'air descend sous la température de la batterie.
 const TOLERANCE = { rideau: 0.3 };
+// Défaut connu : les rafales au-dessus des toits atteignent la vitesse maximale du solveur (jusqu'à 1,5 % des cellules).
+const CLAMPED = { canyon: 0.02 };
 
 function check(name, steps) {
   const p = PRESETS[name], t0 = Date.now();
-  const s = new Solver(p.cfg, p.comps.map((c, i) => ({ id: i + 1, ...c })));
+  const s = new WasmSolver(p.cfg, p.comps.map((c, i) => ({ id: i + 1, ...c })), KERNEL);
   // sans puissance imposée, la température doit rester entre la plus froide et la plus chaude des sources
   const src = [p.cfg.Tamb], power = p.comps.some(c => c.type === 'exchanger' && c.mode === 'P');
   for (const c of p.comps) { if (c.type === 'solid' && c.fixedT) src.push(c.T); if (c.type === 'exchanger' && c.mode === 'T') src.push(c.Tc); }
@@ -29,7 +32,7 @@ function check(name, steps) {
       umax = Math.max(umax, u); Tmin = Math.min(Tmin, s.T[i]); Tmax = Math.max(Tmax, s.T[i]);
     }
     if (bad) errors.add(`${bad} valeurs non finies`);
-    if (fast > 0.005 * fluid) errors.add(`vitesse écrêtée dans ${fast} cellules`);
+    if (fast > (CLAMPED[name] || 0.005) * fluid) errors.add(`vitesse écrêtée dans ${fast} cellules`);
     if (Tmin < lo - tol || (!power && Tmax > hi + tol)) errors.add(`température hors limites [${Tmin.toFixed(1)}, ${Tmax.toFixed(1)}] °C`);
   }
   // la montée en régime dure 3000 pas

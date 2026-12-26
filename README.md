@@ -9,7 +9,8 @@ Simulateur CFD 2D didactique dans le navigateur.
 - Échangeurs : zone poreuse (Δp ∝ v², dans le sens de la plus petite dimension) + source de chaleur (T de batterie ou puissance imposée).
 - Parois adiabatiques ou à température imposée ; la puissance qu'elles échangent est comptée exactement.
 - Ventilateurs : débit imposé par force asservie (régulateur intégral).
-- Moteur GPU (WebGPU, `gpu.js`) avec repli automatique sur le processeur (`solver.js`, dans un Web Worker). Les deux donnent les mêmes résultats.
+- Moteur GPU (WebGPU, `gpu.js`) avec repli automatique sur le processeur : noyau WebAssembly SIMD (`noyau.c`) dans un Web Worker,
+  ou `solver.js` si le navigateur n'a pas ces instructions. Tous donnent les mêmes résultats.
 
 ## Utiliser
 Ouvrir `index.html` dans un navigateur récent (Chrome/Edge 113+, Safari 26+ pour WebGPU). Le fichier est autonome :
@@ -51,26 +52,31 @@ Menu « Cas » en haut de l'interface :
   (Seul l'air est simulé : la surface de l'eau est une paroi à 28 °C.)
 
 ## Fichiers
-- `solver.js` : noyau processeur (aussi utilisable sous Node).
+- `solver.js` : solveur de référence en JavaScript (aussi utilisable sous Node).
+- `noyau.c` : le même pas de calcul en C, 5 à 9 fois plus rapide dans la page ; compilé dans `noyau.wasm`, que `wasm.js` utilise.
 - `gpu.js` : noyau WebGPU (shaders WGSL), même interface que `solver.js`.
-- `worker.js` : exécution de `solver.js` dans un Web Worker, avec repli sur le fil principal.
+- `worker.js` : exécution du solveur processeur dans un Web Worker, avec repli sur le fil principal.
 - `cas.js` : enregistrement, lien de partage et vérification des montages.
 - `fonts/` : IBM Plex Sans et Mono (licence SIL OFL 1.1), intégrées dans `index.html`.
-- `index.src.html` : interface, avec les marqueurs `/*SOLVER*/`, `/*GPU*/`, `/*WORKER*/`, `/*CAS*/` et `/*FONTS*/`.
+- `index.src.html` : interface, avec les marqueurs `/*SOLVER*/`, `/*WASM*/`, `/*NOYAU*/`, `/*GPU*/`, `/*WORKER*/`, `/*CAS*/` et `/*FONTS*/`.
 - `build.py` : régénère `index.html` (`python3 build.py`) ; à relancer après chaque modification des sources.
+  Après une modification de `noyau.c` : `python3 build.py --noyau`.
+
+Les équations sont écrites trois fois (`solver.js`, `noyau.c`, `gpu.js`) : toute modification se reporte dans les trois,
+et les tests comparent les résultats.
 
 ## Tests
 | Commande | Vérifie | Durée |
 |---|---|---|
-| `npm test` | physique (cavité de De Vahl Davis, conduction, bilan d'énergie, pertes de charge, débits), montages, `index.html` à jour | 30 s |
-| `npm run test:presets` | les 18 cas exemples : valeurs finies, températures bornées, débits atteints (`node tests/presets.js rb` pour un seul) | 4 min |
+| `npm test` | physique (cavité de De Vahl Davis, conduction, bilan d'énergie, pertes de charge, débits), noyau WebAssembly identique à `solver.js`, montages, `index.html` à jour | 40 s |
+| `npm run test:presets` | les 18 cas exemples : valeurs finies, températures bornées, débits atteints (`node tests/presets.js rb` pour un seul) | 1 min |
 | `npm run test:gpu` | mêmes champs et mêmes bilans sur le GPU et le processeur | 30 s |
 | `npm run test:ui` | l'interface dans Chromium | 30 s |
 
 Les deux dernières utilisent un GPU émulé par logiciel : aucune carte graphique n'est nécessaire.
 
 ## Dépendances
-Aucune pour utiliser le simulateur. Pour les tests : Node.js 24 ou plus récent ; pour `test:gpu` et `test:ui`,
+Aucune pour utiliser le simulateur. Pour recompiler le noyau : `clang` et `lld` (cible wasm32). Pour les tests : Node.js 24 ou plus récent ; pour `test:gpu` et `test:ui`,
 Playwright (`pip install -r requirements.txt && playwright install chromium`, ou `CHROMIUM=/chemin/vers/chrome`).
 
 ## Limites
@@ -83,3 +89,4 @@ Playwright (`pip install -r requirements.txt && playwright install chromium`, ou
   selon le cas. Plus la grille est fine près des parois, meilleure est l'estimation.
 - La température peut dépasser localement celle des sources (défaut numérique), surtout dans « Rideau d'air de porte »,
   où l'air de la zone froide descend jusqu'à une dizaine de degrés sous la consigne.
+- « Rue canyon » : les rafales atteignent par endroits la vitesse maximale du solveur (jusqu'à 1,5 % des cellules).

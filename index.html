@@ -292,29 +292,32 @@ class Solver {
     this.nx = nx; this.ny = ny;
     const N = nx * ny; this.N = N;
     this.dx = cfg.L / nx;
-    this.f0 = new Float32Array(9 * N); this.f1 = new Float32Array(9 * N);
-    this.g0 = new Float32Array(5 * N); this.g1 = new Float32Array(5 * N);
-    this.rho = new Float32Array(N).fill(1);
-    this.ux = new Float32Array(N); this.uy = new Float32Array(N);
-    this.T = new Float32Array(N).fill(cfg.Tamb);    // température réelle (affichage)
-    this.th = new Float32Array(N);                   // θ = T - Tamb (calcul)
+    this.f0 = this.alloc(Float32Array, 9 * N); this.f1 = this.alloc(Float32Array, 9 * N);
+    this.g0 = this.alloc(Float32Array, 5 * N); this.g1 = this.alloc(Float32Array, 5 * N);
+    this.rho = this.alloc(Float32Array, N).fill(1);
+    this.ux = this.alloc(Float32Array, N); this.uy = this.alloc(Float32Array, N);
+    this.T = this.alloc(Float32Array, N).fill(cfg.Tamb);    // température réelle (affichage)
+    this.th = this.alloc(Float32Array, N);                   // θ = T - Tamb (calcul)
     this.type = new Uint8Array(N);                   // 0 fluide, 1 solide adiabatique, 2 solide à T imposée
-    this.Tw = new Float32Array(N);                   // θ de paroi
-    this.nb = new Int32Array(9 * N);
-    this.sponge = new Float32Array(N);
-    this.drag = new Float32Array(N);
-    this.hk = new Float32Array(N);
-    this.hT = new Float32Array(N);                   // θ batterie
-    this.hq = new Float32Array(N);
-    this.zone = new Int32Array(N).fill(-1);
-    this.fan = new Int32Array(N).fill(-1);
-    this.wall = new Int32Array(N).fill(-1);          // indice de la paroi à T imposée (bilan de puissance)
+    this.Tw = this.alloc(Float32Array, N);                   // θ de paroi
+    this.nb = this.alloc(Int32Array, 9 * N);
+    this.sponge = this.alloc(Float32Array, N);
+    this.drag = this.alloc(Float32Array, N);
+    this.hk = this.alloc(Float32Array, N);
+    this.hT = this.alloc(Float32Array, N);                   // θ batterie
+    this.hq = this.alloc(Float32Array, N);
+    this.zone = this.alloc(Int32Array, N).fill(-1);
+    this.fan = this.alloc(Int32Array, N).fill(-1);
+    this.wall = this.alloc(Int32Array, N).fill(-1);          // indice de la paroi à T imposée (bilan de puissance)
     this.reset = new Uint32Array(N);                 // cellules à réinitialiser (GPU)
     this.step = 0;
     this.fans = []; this.exch = []; this.walls = [];
     this.setScales(comps);
     this.setComponents(comps);
   }
+
+  // redéfini par WasmSolver, qui place les tableaux dans la mémoire WebAssembly
+  alloc(Type, n) { return new Type(n); }
 
   setScales(comps) {
     const cfg = this.cfg, fl = this.fl, dx = this.dx;
@@ -479,7 +482,6 @@ class Solver {
     const tau0 = this.tau0, taug0 = this.taug0, condW = this.condW, gb = this.gb, gb2 = this.gb2;
     const Cs2x = 18 * Math.SQRT2 * CS * CS;
     const fans = this.fans, exch = this.exch, walls = this.walls;
-    const ramp = this.ramp();
     const nf = fans.length, ne = exch.length, nw = walls.length;
     const fanF = new Float64Array(nf), fdx = new Float64Array(nf), fdy = new Float64Array(nf);
     for (let q = 0; q < nf; q++) { fanF[q] = fans[q].F; fdx[q] = fans[q].dx; fdy[q] = fans[q].dy; }
@@ -595,21 +597,27 @@ class Solver {
       }
       rhoA[idx] = rho; uxA[idx] = ux; uyA[idx] = uy; thA[idx] = th + src;
     }
-    this.f0 = fB; this.f1 = fA; this.g0 = gB; this.g1 = gA;
+    this.endStep(fanAcc, exAcc, exT, wAcc);
+  }
+
+  // fin de pas : échange des tampons, régulation des ventilateurs, bilans lissés
+  endStep(fanAcc, exAcc, exT, wAcc) {
+    const { fans, exch, walls } = this, ramp = this.ramp();
+    [this.f0, this.f1] = [this.f1, this.f0]; [this.g0, this.g1] = [this.g1, this.g0];
     this.step++;
-    for (let q = 0; q < nf; q++) {
+    for (let q = 0; q < fans.length; q++) {
       const fn = fans[q];
       fn.meas = fanAcc[q] / Math.max(1, fn.n);
       const target = ramp * this.fanTargetLat(fn);
       fn.F = Math.max(-0.02, Math.min(0.02, fn.F + this.fanKi(fn) * (target - fn.meas)));
     }
     const kP = this.powerScale();
-    for (let z = 0; z < ne; z++) {
+    for (let z = 0; z < exch.length; z++) {
       const e = exch[z];
       e.P = e.P * 0.98 + exAcc[z] * kP * 0.02;
       e.Tm = exT[z] / Math.max(1, e.n) + this.cfg.Tamb;
     }
-    for (let w = 0; w < nw; w++) walls[w].P = walls[w].P * 0.98 + wAcc[w] * kP * 0.02;
+    for (let w = 0; w < walls.length; w++) walls[w].P = walls[w].P * 0.98 + wAcc[w] * kP * 0.02;
   }
 
   // W par unité de θ cumulée sur les cellules en un pas
@@ -624,8 +632,83 @@ class Solver {
   simTime() { return this.step * this.dt; }
 }
 
-if (typeof module !== 'undefined') module.exports = { Solver, FLUIDS, DIRS, MAXF, MAXE, MAXW };
+if (typeof module !== 'undefined') module.exports = { Solver, FLUIDS, DIRS, MAXF, MAXE, MAXW, CX, CY, CS, PRT, PE_CELL, ST_WALL, S_E, S_EPS };
 
+// ===== Solveur processeur accéléré : solver.js dont le pas de calcul est fait par noyau.c (WebAssembly SIMD) =====
+// Les tableaux de Solver sont placés dans la mémoire WebAssembly ; tout le reste du code est hérité.
+
+// Sous Node, solver.js est un module ; dans la page, ce fichier est écrit à sa suite.
+const REF = typeof module !== 'undefined' ? require('./solver.js')
+  : { Solver, MAXF, MAXE, MAXW, CX, CY, CS, PRT, PE_CELL, ST_WALL, S_E, S_EPS };
+
+class WasmSolver extends REF.Solver {
+  // kernel : octets de noyau.wasm
+  constructor(cfg, comps, kernel) {
+    WasmSolver.kernel = kernel;      // lu par alloc(), que le constructeur de Solver appelle
+    super(cfg, comps);
+    this.wasm = true;
+  }
+
+  alloc(Type, n) {
+    if (!this.memory) this.openMemory();
+    const a = new Type(this.memory.buffer, this.top, n);
+    this.top += Math.ceil(a.byteLength / 16) * 16;
+    return a;
+  }
+
+  openMemory() {
+    // au plus 230 octets par cellule, plus la pile, les constantes et les petits tableaux
+    this.memory = new WebAssembly.Memory({ initial: Math.ceil((230 * this.N + 262144) / 65536) });
+    this.kernel = new WebAssembly.Instance(new WebAssembly.Module(WasmSolver.kernel), { env: { memory: this.memory } }).exports;
+    this.top = Math.ceil(this.kernel.__heap_base.value / 16) * 16;
+    this.grid = this.alloc(Int32Array, 32); this.params = this.alloc(Float32Array, 16);
+    this.fanIn = this.alloc(Float32Array, 4 * REF.MAXF);
+    this.fanAcc = this.alloc(Float64Array, REF.MAXF); this.exAcc = this.alloc(Float64Array, REF.MAXE);
+    this.exT = this.alloc(Float64Array, REF.MAXE); this.wAcc = this.alloc(Float64Array, REF.MAXW);
+    this.runs = this.alloc(Int32Array, this.N + 2); this.special = this.alloc(Int32Array, this.N);
+  }
+
+  // sépare les cellules ordinaires, en suites [début, fin[, des cellules particulières (voir noyau.c)
+  buildNeighbors() {
+    super.buildNeighbors();
+    const { N, nx, type, nb, runs, special } = this;
+    const shift = Array.from(REF.CX, (x, k) => x + REF.CY[k] * nx);
+    let nr = 0, ns = 0, start = -1;
+    for (let i = 0; i <= N; i++) {
+      let plain = i < N && type[i] === 0 && this.drag[i] === 0 && this.zone[i] < 0 && this.fan[i] < 0;
+      for (let k = 0; plain && k < 9; k++) plain = nb[k * N + i] === i - shift[k];
+      if (plain) { if (start < 0) start = i; continue; }
+      if (start >= 0) { runs[2 * nr] = start; runs[2 * nr + 1] = i; nr++; start = -1; }
+      if (i < N && type[i] === 0) special[ns++] = i;
+    }
+    this.nRuns = nr; this.nSpecial = ns;
+  }
+
+  stepOnce() {
+    const ptr = (a) => a.byteOffset;
+    // même ordre que les structures Grid et Params de noyau.c
+    this.grid.set([this.N, this.nx, this.nRuns, this.nSpecial, ...[this.f0, this.f1, this.g0, this.g1, this.rho, this.ux, this.uy, this.th,
+      this.sponge, this.drag, this.hk, this.hT, this.hq, this.Tw, this.nb, this.zone, this.fan, this.wall, this.runs, this.special,
+      this.fanIn, this.fanAcc, this.exAcc, this.exT, this.wAcc].map(ptr)]);
+    this.params.set([this.tau0, this.taug0, this.gb, this.gb2, 18 * Math.SQRT2 * REF.CS ** 2, REF.PE_CELL, this.condW, REF.ST_WALL,
+      REF.S_E, REF.S_EPS, REF.PRT]);
+    this.fans.forEach((f, i) => { this.fanIn[4 * i] = f.F; this.fanIn[4 * i + 1] = f.dx; this.fanIn[4 * i + 2] = f.dy; });
+    this.fanAcc.fill(0); this.exAcc.fill(0); this.exT.fill(0); this.wAcc.fill(0);
+    this.kernel.step(ptr(this.grid), ptr(this.params));
+    this.endStep(this.fanAcc, this.exAcc, this.exT, this.wAcc);
+  }
+}
+
+// Solveur le plus rapide disponible : le noyau WebAssembly si le navigateur a les instructions SIMD, sinon solver.js.
+function fastestSolver(cfg, comps, kernel) {
+  try { if (WebAssembly.validate(kernel)) return new WasmSolver(cfg, comps, kernel); }
+  catch (e) { /* WebAssembly absent, interdit par la page, ou mémoire refusée */ }
+  return new REF.Solver(cfg, comps);
+}
+
+if (typeof module !== 'undefined') module.exports = { WasmSolver, fastestSolver };
+
+const KERNEL = Uint8Array.from(atob('AGFzbQEAAAABBgFgAn9/AAIPAQNlbnYGbWVtb3J5AgABAwIBAAQFAXABAQEGDwJ/AUGAgAQLfwBBgIAECwcWAgRzdGVwAAALX19oZWFwX2Jhc2UDAQrzRgHwRhIJfRh/AX0BewF9AXsBfQF7AX0HewF/AX0Bexp/AXsBfyp7JX0gASoCKCECIAEqAiQhAyABKgIgIQQgASoCFCEFIAEqAhAhBiABKgIMIQcgASoCCCEIIAEqAgQhCSABKgIAIQogACgCLCELIAAoAighDCAAKAIkIQ0gACgCICEOIAAoAhwhDyAAKAIUIRAgACgCMCERIAAoAhghEiAAKAIQIRMgACgCACEUAkAgACgCCCIVQQFIDQAgE0F8aiIWIBRBFGwgACgCBCIXQQJ0IhhraiEZIBYgFEEFdCAYamohGiAUQRxsIBhqIBNqQQRqIRsgFEEYbCAYayATakEEaiEcIBJBfGohHSAXIBRBAnQiHmohHyAUQQF0IBdrISAgEyAUQQxsQQRqIhhqISEgEiAYaiEiQwAAgD8gBZUiI/0TISRDAACAPyAClSIl/RMhJkMAAMBAIANDAABAQJSTIif9EyEoQwAAwEAgBEMAAEBAlJMiKf0TISogCf0TISsgBP0TISwgBv0TIS0gCv0TIS4gCP0TIS8gB/0TITAgACgCWCExIAOMIjL9EyEzQQAhNANAAkAgMSA0QQN0aiIYQQRqKAIAIjUgGCgCACIXTA0AAkACQCA1IBdrIjZBBE8NACAXITcMAQsgCyAXQQJ0IhhqITggDCAYaiE5IA0gGGohOiAOIBhqITsgDyAYaiE8IBAgGGohPSARIBhqIT4gEiAYaiE/IBogGGohQCAbIBhqIUEgHCAYaiFCIBkgGGohQyAhIBhqIUQgIiAYaiFFIBMgGGohRiAXIDZBfHEiR2ohNyATIB8gF2pBAnQiGGohSCASIBhqIUkgEyAgIBdqQQJ0IhhqIUogEiAYaiFLIBYgFCAXakECdCIYaiFMIB0gGGohTUEAIRggRyEXA0AgPiAYav0AAgAhTiA9IBhqIk8gQiAYav0AAgAiUCBDIBhq/QACACJR/eQBIlIgQSAYav0AAgAiU/3kASBAIBhq/QACACJU/eQBIlUgRiAYav0AAgAiVv0MAACAQAAAgEAAAIBAAACAQP3mASBEIBhq/QACACJXIEwgGGr9AAIAIlj95AEiWSBKIBhq/QACACJa/eQBIEggGGr9AAIAIlv95AEiXCBc/eQB/eUB/eQBIl0gXCBW/eQBIFX95AEiXv0MAAAAAAAAAAAAAAAAAAAAACJfIF79DAAAgD8AAIA/AACAPwAAgD8iYP3kASJe/QzNzEw+zcxMPs3MTD7NzEw+/UQgXv0MAACgQAAAoEAAAKBAAACgQP1D/U79UiJh/eUBIGEgYP3kASJe/QwAAEBAAABAQAAAQEAAAEBAImL95gH9DJqZmT6amZk+mpmZPpqZmT4iYyBNIBhq/QACACJkID8gGGr9AAIAImX95AEgSyAYav0AAgAiZv3kASBFIBhq/QACACJn/eQBIEkgGGr9AAIAImj95AEiaSBe/eYBIGkgMP3mASAv/eQB/eYBIF4gX/3mASJq/eQBImv9DAAAAD8AAAA/AAAAPwAAAD8iX/3mASBSIFr95AEgWyBUIFP95AEibP3kAf3lASJt/eQBIF795wEibiBu/eYBIGogWCBR/eQBIFcgUP3kASBT/eQB/eUBIFT95AH95AEibyBe/ecBInAgcP3mAf3kAf3jASJx/ecBIGAgcSBj/UT9UiJjIHD95gEicCBw/eYBInIgYyBu/eYBIm4gbv3mASJz/eQB/eYBImP95AEgM/3mASBwIGr95gEidCBuIGv95gEidf3kASJ2ICj95gH95QEgXf3kASJdIHYgKv3mASBhIGH95AEgY/3lASBVIFX95AEgVv0MAACAwAAAgMAAAIDAAACAwP3mASBc/eUB/eQBIlX95AEiViAs/eYB/eUBIFX95AEiY/3lAf0MOY7jPTmO4z05juM9OY7jPSJV/eYBIGEgVf3mASJ2/eQB/QsCACBPIB5qIk8gdiBd/Qw5jmM9OY5jPTmOYz05jmM9Inf95gH95QEgY/0MOY7jvDmO47w5juO8OY7jvP3mAf3kASJVIG/9DKuqKj6rqio+q6oqPquqKj4iXP3mASJv/eQBIFkgWiBb/eQB/eUBImH9DAAAAEAAAABAAAAAQAAAAEAgVv0Mq6qqPquqqj6rqqo+q6qqPiJ4/eYBInkgYSBzIHL95QEgXv3mAf3kASJW/eUBIF/95gEiYSBh/eYBIFMgUf3kASBQIFT95AH95QEiciBwIF795gEicyBu/eYB/eUBIlkgWf3mASJhIGH95AH95AEgeSBW/eQBIF/95gEiYSBh/eYB/eQB/eMBIC395gEgXv3nASBOIC795AEiYSBh/eYB/eQB/eMBIGH95AEief3nASJhIFb95gH95QEgdCB1/eUBIGAgYSBf/eYB/eUBIk4gTv3kAf3mAf3kAf0MAACAPgAAgD4AAIA+AACAPiJ0/eYBIlb95AEgcyBUIFEgVyBY/eUBIlcgV/3kAf3kASBQIFP95AH95QH95AEiU/3kAf0MAACAQQAAgEEAAIBBAACAQSBh/QwAAABBAAAAQQAAAEEAAABBIlT95gH95QEgVCBh/eUB/ecBIlT94QEiUP3mASBgIFQgX/3mAf3lASJUIGr95gH95QEgU/3kASJgIFz95gEiUf3lAf0LAgAgTyAeaiJPIFUgayBt/eQBIFz95gEiU/3kASBWIG4gXv3mASBSIFsgWv3lASJaIFr95AH95AEgbP3lASJa/eQBIFD95gEgVCBr/eYB/eUBIFr95AEiVCBc/eYBIlD95AH95QH9CwIAIE8gHmoiTyBVIG/95QEgVv3kASBR/eQB/QsCACBPIB5qIk8gVSBTIFb95AH95QEgUP3kAf0LAgAgTyAeaiJPIFT9DKuqqj2rqqo9q6qqPauqqj0iUP3mASBT/eQBIlMgYCBQ/eYBIG/95AEiYCBjIHf95gEgdv3kASBd/Qw5juM8OY7jPDmO4zw5juM8/eYB/eQBIlD95AEiUf3kASByIGEgWf3mAf3lASBOIG4gav3mASBwIGv95gH95AH95gH95AEgdP3mASJU/eQB/QsCACBPIB5qIk8gUyBU/eUBIFAgYP3lASJg/eQB/QsCACBPIB5qIk8gVCBT/eUBIGD95AH9CwIAIE8gHmogUSBUIFP95AH95QH9CwIAIDwgGGoiTyBl/QwAAIC/AACAvwAAgL8AAIC/IHEgYv3mASAk/eYBIF/95AEgeSBf/eYBIC795QEgJv3mASAr/eQB/esB/ecBIlMgZSBpIHj95gH95QH95gH95AH9CwIAIE8gHmoiTyBkIFMgZCBp/Qyrqiq+q6oqvquqKr6rqiq+/eYBIlT95AEgaSBf/eYBIl8gcP3mASJg/eUB/eYB/eQB/QsCACBPIB5qIk8gZiBTIFQgZv3kASBfIG795gEiX/3lAf3mAf3kAf0LAgAgTyAeaiJPIGcgUyBUIGf95AEgYP3kAf3mAf3kAf0LAgAgTyAeaiBoIFMgVCBo/eQBIF/95AH95gH95AH9CwIAIDsgGGogXv0LAgAgOiAYaiBw/QsCACA5IBhqIG79CwIAIDggGGogaf0LAgAgGEEQaiEYIBdBfGoiFw0ACyA2IEdGDQELIDUgN2shFyAPIDdBAnQiGGohOCAQIBhqITkgISAYaiE6ICIgGGohOyATIBhqITwgEiAYaiE9IBEgGGohPiAOIBhqIT8gDSAYaiFAIAwgGGohQSALIBhqIUIgGSAYaiFDIBsgGGohRCAaIBhqIUUgHCAYaiFGIBMgHyA3akECdCIYaiFIIBIgGGohSSASICAgN2pBAnQiGGohSiATIBhqIUsgHSAUIDdqQQJ0IhhqIUwgFiAYaiFNQQAhGANAID4gGGoqAgAheiA5IBhqIk8gRiAYaioCACJ7IEMgGGoqAgAifJIifSBEIBhqKgIAIn6SIEUgGGoqAgAif5IigAEgPCAYaioCACKBAUMAAIBAlCA6IBhqKgIAIoIBIE0gGGoqAgAigwGSIoQBIEsgGGoqAgAihQGSIEggGGoqAgAihgGSIocBIIcBkpOSIogBIIcBIIEBkiCAAZIiiQFDAAAAACCJAUMAAIA/kiKJAUMAAKBAXRtDAAAAACCJAUPNzEw+XhsiigGTIIoBQwAAgD+SIokBQwAAQECUQ5qZmT4gTCAYaioCACKLASA9IBhqKgIAIowBkiBKIBhqKgIAIo0BkiA7IBhqKgIAIo4BkiBJIBhqKgIAIo8BkiKQASCJAZQgkAEgB5QgCJKUIIkBQwAAAACUIpEBkiKSAUMAAAA/lCB9IIUBkiCGASB/IH6SIpMBkpMilAGSIIkBlSKVASCVAZQgkQEggwEgfJIgggEge5IgfpKTIH+SkiKWASCJAZUilwEglwGUkpEimAGVQwAAgD8gmAFDmpmZPl4bIpkBIJcBlCKXASCXAZQimgEgmQEglQGUIpUBIJUBlCKbAZKUIpkBkiAylCCXASCRAZQinAEglQEgkgGUIp0BkiKeASAnlJMgiAGSIogBIJ4BICmUIIoBIIoBkiCZAZMggAEggAGSIIEBQwAAgMCUIIcBk5IigAGSIocBIASUkyCAAZIigQGTQzmO4z2UIIoBQzmO4z2UIpkBkjgCACBPIB5qIk8gmQEgiAFDOY5jPZSTIIEBQzmO47yUkiKAASCWAUOrqio+lCKWAZIghAEghQEghgGSkyKKAUMAAABAIIcBQ6uqqj6UIp4BIIoBIJsBIJoBkyCJAZSSIocBk0MAAAA/lCKKASCKAZQgfiB8kiB7IH+SkyKaASCXASCJAZQimwEglQGUkyKEASCEAZQiigEgigGSkiCeASCHAZJDAAAAP5QiigEgigGUkpEgBpQgiQGVIHogCpIiigEgigGUkpEgigGSIp4BlSKKASCHAZSTIJwBIJ0Bk0MAAIA/IIoBQwAAAD+UkyJ6IHqSlJJDAACAPpQihwGSIJsBIH8gfCCCASCDAZMiggEgggGSkiB7IH6Sk5IifpJDAACAQSCKAUMAAABBlJNDAAAAQSCKAZOVIn+MInuUQwAAgD8gf0MAAAA/lJMifyCRAZSTIH6SInxDq6oqPpQiggGTOAIAIE8gHmoiTyCAASCSASCUAZJDq6oqPpQifpIghwEglQEgiQGUIH0ghgEghQGTIoUBIIUBkpIgkwGTIoUBkiB7lCB/IJIBlJMghQGSIn9Dq6oqPpQie5KTOAIAIE8gHmoiTyCAASCWAZMghwGSIIIBkjgCACBPIB5qIk8ggAEgfiCHAZKTIHuSOAIAIE8gHmoiTyB/Q6uqqj2UIH6SIn4gfEOrqqo9lCCWAZIieyCBAUM5jmM9lCCZAZIgiAFDOY7jPJSSInySIoABkiCaASCKASCEAZSTIHoglQEgkQGUIJcBIJIBlJKUkkMAAIA+lCJ/kjgCACBPIB5qIk8gfiB/kyB8IHuTIooBkjgCACBPIB5qIk8gfyB+kyCKAZI4AgAgTyAeaiCAASB/IH6SkzgCACA4IBhqIk8gjAFDAACAvyCeAUMAAAA/lCAKkyAllCAJkiJ+IJgBQwAAQECUICOUQwAAAD+SIn8gfiB/XhuVIn4gjAEgkAFDq6qqPpSTlJI4AgAgTyAeaiJPIIsBIH4giwEgkAFDq6oqvpQif5IgkAFDAAAAP5QiigEglwGUIpEBk5SSOAIAIE8gHmoiTyCNASB+IH8gjQGSIIoBIJUBlCKKAZOUkjgCACBPIB5qIk8gjgEgfiB/II4BkiCRAZKUkjgCACBPIB5qII8BIH4gfyCPAZIgigGSlJI4AgAgPyAYaiCJATgCACBAIBhqIJcBOAIAIEEgGGoglQE4AgAgQiAYaiCQATgCACAYQQRqIRggF0F/aiIXDQALCyA0QQFqIjQgFUcNAAsLAkAgACgCDCJGQQFIDQAgASoCHCElIAEqAhghI0MAAIA/IAWVISdDAACAPyAClSEpIBRBAXQhNyASIBRBBHQiHmohNiASIBRBA3QiGGohRyASIBRBAnQiOGohFiATIBRBBXRqIRkgEyAeaiEaIBMgGGohGyATIDhqIRxDAADAQCADQwAAQECUkyEyQwAAwEAgBEMAAEBAlJMhAiASIBRBA2xBAnQiOWohHSATIBRBB2xBAnQiQmohHyATIBRBBmxBAnQiQ2ohICATIBRBBWxBAnQiRGohISATIDlqISIgA4whAyAAKAI0ITUgACgCTCEUIAAoAlAhFSAAKAJIITEgACgCXCFAIBhBAnQhRSA4QQJ0IToDQCAMIEAoAgBBAnQiGGoiSCoCACKJASCJAZQgDSAYaiJJKgIAIpcBIJcBlJIifkMAAMA/lCGQASATIBhqIRcCQAJAIDEgGGoiHigCACJPQQBIDQAgEyBPQQJ0aioCACGDAQwBCwJAIE9BfkcNACCJASCXAZJDAAAAAJQilQEglQGUQwAAkECUIJABk0M5jmM/lCAXKgIAkyGDAQwBCyAXKgIAIYMBCwJAAkAgHiA4aigCACI8QX9KIkoNAAJAIDxBfkYNACAXIDlqKgIAIYsBDAILIIkBQwAAAACUIJcBkiKVASCVAZRDAACQQJQgkAGTQzmOYz6UIBcgOWoqAgCTIYsBDAELIBwgPEECdGoqAgAhiwELAkACQCAeIDdBAnQiO2ooAgAiPUF/SiJLDQACQCA9QX5GDQAgFyA6aioCACGSAQwCCyCJASCXAUMAAAAAlJIilQEglQGUQwAAkECUIJABk0M5jmM+lCAXIDpqKgIAkyGSAQwBCyAbID1BAnRqKgIAIZIBCyALIBhqIUECQAJAIB4gOWooAgAiPkF/SiJMDQACQCA+QX5GDQAgFyA4aioCACGMAQwCCyCJAUMAAAAAlCCXAZMilQEglQGUQwAAkECUIJABk0M5jmM+lCAXIDhqKgIAkyGMAQwBCyAiID5BAnRqKgIAIYwBCyBBKgIAIX8CQAJAIB4gOmooAgAiP0F/SiJNDQACQCA/QX5GDQAgFyA7aioCACF7DAILIJcBQwAAAACUIIkBkyKVASCVAZRDAACQQJQgkAGTQzmOYz6UIBcgO2oqAgCTIXsMAQsgGiA/QQJ0aioCACF7CwJAAkAgHiBEaigCACI0QX9KDQACQCA0QX5GDQAgFyBCaioCACF8DAILIIkBIJcBkiKVASCVAZRDAACQQJQgkAGTQzmOYz2UIBcgQmoqAgCTIXwMAQsgISA0QQJ0aioCACF8CwJAAkAgHiBDaigCACI0QX9KDQACQCA0QX5GDQAgFyBFaioCACGAAQwCCyCJASCXAZMilQEglQGUQwAAkECUIJABk0M5jmM9lCAXIEVqKgIAkyGAAQwBCyAgIDRBAnRqKgIAIYABCwJAAkAgHiBCaigCACI0QX9KDQACQCA0QX5GDQAgFyBEaioCACGVAQwCCyCXASCJAZIilQEglQGUQwAAkECUIJABk0M5jmM9lCAXIERqKgIAkyGVAQwBCyAfIDRBAnRqKgIAIZUBCwJAAkAgHiBFaigCACIeQX9KDQACQCAeQX5GDQAgFyBDaioCACGQAQwCCyCXASCJAZMiigEgigGUQwAAkECUIJABk0M5jmM9lCAXIENqKgIAkyGQAQwBCyAZIB5BAnRqKgIAIZABCyB+kSAllCAjkiF+IBIgGGohHgJAAkAgT0F/TA0AIBIgT0ECdGoqAgAhhgEMAQsgHioCACGGAQJAAkAgT0ECag4CAAIBC0MAAAAAIH9Dq6qqPpQgiQEglwGSQwAAAACUIooBQwAAAABeGyCKAUMAAIA/kpQhhgEMAQsgACgCREF9IE9rQQJ0IhdqKgIAIYoBIAAoAlQgF2ooAgAhFwJAAkAgI0MAAAAAYEUNACCKASB/kyB+lCCGAZIhigEMAQsgigFDq6oqP5QghgGTIYoBCwJAIBdBAEgNACAAKAJwIBdBA3RqIhcgFysDACCKASCGAZO7oDkDAAsgigEhhgELAkACQCBKDQAgHiA5aioCACGHAQJAAkAgPEECag4CAAMBC0MAAAAAIH9Dq6oqPpQgiQFDAAAAAJQglwGSIooBQwAAAABeGyCKAUMAAEBAlEMAAIA/kpQhhwEMAgsgACgCREF9IDxrQQJ0IhdqKgIAIYoBIAAoAlQgF2ooAgAhFwJAAkAgI0MAAAAAYEUNACCKASB/kyB+lCCHAZIhigEMAQsgigFDq6qqPpQghwGTIYoBCwJAIBdBAE4NACCKASGHAQwCCyAAKAJwIBdBA3RqIhcgFysDACCKASCHAZO7oDkDACCKASGHAQwBCyAWIDxBAnRqKgIAIYcBCwJAAkAgSw0AIB4gOmoqAgAhfQJAAkAgPUECag4CAAMBC0MAAAAAIH9Dq6oqPpQgiQEglwFDAAAAAJSSIooBQwAAAABeGyCKAUMAAEBAlEMAAIA/kpQhfQwCCyAAKAJEQX0gPWtBAnQiF2oqAgAhigEgACgCVCAXaigCACEXAkACQCAjQwAAAABgRQ0AIIoBIH+TIH6UIH2SIYoBDAELIIoBQ6uqqj6UIH2TIYoBCwJAIBdBAE4NACCKASF9DAILIAAoAnAgF0EDdGoiFyAXKwMAIIoBIH2Tu6A5AwAgigEhfQwBCyBHID1BAnRqKgIAIX0LAkACQCBMDQAgHiA4aioCACGBAQJAAkAgPkECag4CAAMBC0MAAAAAIH9Dq6oqPpQgiQFDAAAAAJQglwGTIooBQwAAAABeGyCKAUMAAEBAlEMAAIA/kpQhgQEMAgsgACgCREF9ID5rQQJ0IhdqKgIAIYoBIAAoAlQgF2ooAgAhFwJAAkAgI0MAAAAAYEUNACCKASB/kyB+lCCBAZIhigEMAQsgigFDq6qqPpQggQGTIYoBCwJAIBdBAE4NACCKASGBAQwCCyAAKAJwIBdBA3RqIhcgFysDACCKASCBAZO7oDkDACCKASGBAQwBCyAdID5BAnRqKgIAIYEBCwJAAkAgTQ0AIB4gO2oqAgAhggECQAJAID9BAmoOAgADAQtDAAAAACB/Q6uqKj6UIJcBQwAAAACUIIkBkyKJAUMAAAAAXhsgiQFDAABAQJRDAACAP5KUIYIBDAILIAAoAkRBfSA/a0ECdCIeaioCACGJASAAKAJUIB5qKAIAIR4CQAJAICNDAAAAAGBFDQAgiQEgf5MgfpQgggGSIYkBDAELIIkBQ6uqqj6UIIIBkyGJAQsCQCAeQQBODQAgiQEhggEMAgsgACgCcCAeQQN0aiIeIB4rAwAgiQEgggGTu6A5AwAgiQEhggEMAQsgNiA/QQJ0aioCACGCAQsgFCAYaigCACEXAkACQAJAIBUgGGooAgAiPUEASA0AIBEgGGoqAgAhhAEgACgCYCIeRQ0BIB4gPUEEdGoiHioCCCAeKgIAIpcBlCGJASAeKgIEIJcBlCGKAUEAIU8MAgsgESAYaioCACGEAQtBASFPQQAhHkMAAAAAIYoBQwAAAAAhiQELIDUgGGoqAgAhlgECQAJAIBdBAEgiPEUNAEMAAAAAIXpDAAAAACGPAUMAAAAAIZMBDAELIAAoAkAgGGoqAgAhkwEgACgCPCAYaioCACF6IAAoAjggGGoqAgAhjwELIIcBIIYBkiB9kiCBAZIgggGSIpcBIAeUIAiSIJcBlCCJAZIgjAEgiwGSIpkBIJIBkiB7kiKNASCDAZIggAEgfJIimAEglQGSIJABkiKOAZIiiQFDAAAAACCJAUMAAIA/kiKJAUMAAKBAXRtDAAAAACCJAUPNzEw+XhsihQFDAACAP5IiiQGUIn5DAAAAP5QgmAEgkgGSIHsgkAEglQGSIpQBkpMimgGSIIkBlSF/IIkBIIoBlCKKAUMAAAA/lCCLASB8kiCMASCAAZIglQGSkyCQAZIimwGSIIkBlSGRASCVASB8kiCAASCQAZKTIYgBIJkBIJIBIHuSkyGZASCYASB7IJIBkyKSASCSAZKSIJQBkyGSASCMASCLAZMieyB7kiB8kiCAASCVAZKTIJABkiF7II4BII4BkiCDAUMAAIDAlCCNAZOSIXwgjgEggwFDAACAQJQgjQEgjQGSk5IhgAECQCCWAUMAAAAAXkUNACB+IIkBIJYBIH8gf5QgkQEgkQGUkpEilQEglQGSlEMAAIA/kpFDAAAAP5QilQFDAAAAv5IikAEgkAGSlCKQASB/IJUBQwAAAD+SIpUBlSJ/lJMhfiCKASCQASCRASCVAZUikQGUkyGKAQsgiAFDAAAAQCCFASCFAZIgiQFDAABAQJRDmpmZPiCRASCRAZQgfyB/lJKRIoMBlUMAAIA/IIMBQ5qZmT5eGyKVASCRAZQikAEgkAGUIpEBIJUBIH+UIpUBIJUBlCJ/kpQimAGTIHySIo4BQ6uqqj6UIowBIJkBIH8gkQGTIIkBlJIiiwGTQwAAAD+UIn8gf5QgiAEgkAEgiQGUIpYBIJUBlJMikQEgkQGUIn8gf5KSIIwBIIsBkkMAAAA/lCJ/IH+UkpEgBpQgiQGVIIQBIAqSIn8gf5SSkSB/kiKEAZUifyCRAZSTQwAAgD8gf0MAAAA/lJMijAEglQEgigGUIJABIH6UkpSSQwAAgD6UIpEBIJUBIIkBlCCSAZJDAACAQSB/QwAAAEGUk0MAAABBIH+TlSKNAYwiiAGUQwAAgD8gjQFDAAAAP5STIpQBIH6UkyCSAZIinAFDq6qqPZQgfiCaAZJDq6oqPpQijQGSIpIBkiGaASCQASCKAZQinQEglQEgfpQingGSIn4gApQgjgEgBJSTIHySInxDOY5jPZQghQFDOY7jPZQijgGSIIABIIUBkyCYAZIgA5QgfiAylJMggAGSIoABQzmO4zyUkiJ+IJYBIHuSIIgBlCCUASCKAZSTIHuSIoUBQ6uqqj2UIIoBIJsBkkOrqio+lCKKAZIimAGTIXsgkQEgkgGTIYgBIJIBIJEBkyGWASCSASCYASB+kiKYAZIhlAEgjgEggAFDOY5jPZSTIHxDOY7jvJSSIn4gjQEgmQEgfyCLAZSTIJ0BIJ4BkyCMASCMAZKUkkMAAIA+lCJ/kpMhiwEghQFDq6oqPpQhhQEgfiCKAZMgf5IhjAEgfiCKAZIgf5IhmQEgfyCcAUOrqio+lCKbAZIhnAEgfiCNAZIhjQFDAACAvyCEAUMAAAA/lCAKkyAplCAJkiJ+IIMBQwAAQECUICeUQwAAAD+SIn8gfiB/XhuVIn4glwFDq6oqvpQifyCCAZIglwFDAAAAP5QigwEglQGUIoQBkpQhnQEgeiCXAZMgjwGUIJMBII8BQwAAAABeGyKSAUOrqio+lCKKASCCAZIhggEgfiB/IH2SIIQBk5QhjwEgigEgfZIhfSB+IH8ggQGSIIMBIJABlCKDAZKUIYQBIIoBIIEBkiGBASB+IH8ghwGSIIMBk5QhfyCKASCHAZIhigEgfiCGASCXAUOrqqo+lJOUIX4gkgFDq6qqPpQghgGSIYYBIIABIHyTQzmO4z2UIXwCQCBPDQAgACgCZCA9QQN0aiJPIE8rAwAgHioCCCCVAZQgHioCBCCQAZSSu6A5AwALIJgBIJoBkyGAASCIASB7kiGHASCWASB7kiF7IJQBIJEBkiGRASCLASCbAZIhgwEgjAEghQGSIYsBIJkBIIUBkyGFASCNASCcAZMhjAEgggEgnQGSIYIBIH0gjwGSIX0ggQEghAGSIYEBIIoBIH+SIX8ghgEgfpIhfiB8II4BkiGKAQJAIDwNACAAKAJoIBdBA3QiHmoiFyAXKwMAIJIBu6A5AwAgACgCbCAeaiIeIB4rAwAglwG7oDkDAAsgECAYaiIeIIoBOAIAIB4gOGoghQE4AgAgHiA7aiCMATgCACAeIDlqIIsBOAIAIB4gOmoggwE4AgAgHiBEaiCRATgCACAeIENqIHs4AgAgHiBCaiCHATgCACAeIEVqIIABOAIAIA8gGGoiHiB+OAIAIB4gOGogfzgCACAeIDtqIH04AgAgHiA5aiCBATgCACAeIDpqIIIBOAIAIA4gGGogiQE4AgAgSSCQATgCACBIIJUBOAIAIEEgkgEglwGSOAIAIEBBBGohQCBGQX9qIkYNAAsLCwAnBnNvdXJjZTDJAfP8fiWO6bqBDtucrY3Z+krkogROX9fu2ns54kNC'), c => c.charCodeAt(0));
 </script>
 <script>
 // ===== Portage WebGPU du solveur (mêmes équations que solver.js) =====
@@ -1028,11 +1111,11 @@ class GpuSolver extends Solver {
 // ===== Solveur processeur dans un Web Worker (même interface que GpuSolver) =====
 // Le calcul tourne en tâche de fond : l'affichage reste fluide et le processeur calcule sans attendre l'écran.
 
-// Exécuté dans le worker, à la suite de solver.js.
+// Exécuté dans le worker, à la suite de solver.js, de wasm.js et du noyau (KERNEL).
 function workerMain() {
   let s = null, gen = 0;
   self.onmessage = ({ data: m }) => {
-    if (m.cmd === 'init') { s = new Solver(m.cfg, m.comps); self.postMessage({ ready: true }); }
+    if (m.cmd === 'init') { s = fastestSolver(m.cfg, m.comps, KERNEL); self.postMessage({ ready: true, wasm: !!s.wasm }); }
     else if (m.cmd === 'set') { gen = m.gen; s.setComponents(m.comps); }
     else if (m.cmd === 'run') {
       s.run(m.n);
@@ -1049,7 +1132,7 @@ function workerMain() {
 }
 
 class WorkerSolver extends Solver {
-  // source : texte de solver.js
+  // source : texte du script « solver-src » de la page
   static create(cfg, comps, source) {
     const s = new WorkerSolver(cfg, comps);
     s.gen = 0; s.lost = false; s.resolve = null; s.recycled = null;
@@ -1058,7 +1141,7 @@ class WorkerSolver extends Solver {
       const w = new Worker(url);
       s.w = w;
       w.onmessage = ({ data }) => {
-        if (data.ready) { URL.revokeObjectURL(url); resolve(s); } else s.receive(data);
+        if (data.ready) { URL.revokeObjectURL(url); s.wasm = data.wasm; resolve(s); } else s.receive(data);
       };
       w.onerror = (e) => { s.lost = true; w.terminate(); reject(new Error(e.message || 'Web Worker indisponible')); s.settle(false); };
       w.postMessage({ cmd: 'init', cfg, comps });
@@ -1098,9 +1181,11 @@ class WorkerSolver extends Solver {
 }
 
 // Repli si les Web Workers sont interdits : calcul par petits lots sur le fil principal.
-class MainThreadSolver extends Solver {
-  async runAsync(n) { this.run(n); await new Promise(r => setTimeout(r)); return true; }
-  destroy() { this.destroyed = true; }
+function mainThreadSolver(cfg, comps) {
+  const s = fastestSolver(cfg, comps, KERNEL);
+  s.runAsync = async (n) => { s.run(n); await new Promise(r => setTimeout(r)); return true; };
+  s.destroy = () => { s.destroyed = true; };
+  return s;
 }
 
 // ===== Montages : sauvegarde JSON, lien de partage, vérification des données ouvertes =====
@@ -1420,7 +1505,7 @@ async function createCpu() {
     try { return await WorkerSolver.create(cfg, comps, $('solver-src').textContent); }
     catch (e) { workerOk = false; }
   }
-  return new MainThreadSolver(cfg, comps);
+  return mainThreadSolver(cfg, comps);
 }
 // Renvoie false si une reconstruction plus récente a pris le relais.
 async function rebuild() {
@@ -2096,7 +2181,7 @@ function updateNumInfo() {
     <dt>Vitesse de référence</dt><dd>${nf(s.Uref, 2)} m/s</dd>
     <dt>Viscosité physique</dt><dd>${fl.nu.toExponential(2)} m²/s</dd>
     <dt>Viscosité de base du calcul</dt><dd>${s.nuEff.toExponential(2)} m²/s</dd>
-    <dt>Moteur</dt><dd>${engine === 'gpu' ? 'GPU (WebGPU)' : solver instanceof WorkerSolver ? 'Processeur (tâche de fond)' : 'Processeur'}</dd>
+    <dt>Moteur</dt><dd>${engine === 'gpu' ? 'GPU (WebGPU)' : `Processeur (${s.wasm ? 'WebAssembly' : 'JavaScript'}${s instanceof WorkerSolver ? ', tâche de fond' : ''})`}</dd>
     <dt>Écoulement</dt><dd>MRT D2Q9 + LES</dd>
     <dt>Thermique</dt><dd>D2Q5, Péclet de maille ≤ 6</dd>`;
 }

@@ -1,14 +1,20 @@
-"""Assemble index.html à partir de index.src.html, des scripts et des polices.
+"""Assemble index.html à partir de index.src.html, des scripts, du noyau et des polices.
 
 python3 build.py          régénère index.html
+python3 build.py --noyau  recompile d'abord noyau.c en noyau.wasm (demande clang et lld)
 python3 build.py --check  vérifie seulement que index.html est à jour (code de sortie 1 sinon)
 """
 import base64
+import hashlib
+import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-SCRIPTS = {'/*SOLVER*/': 'solver.js', '/*GPU*/': 'gpu.js', '/*WORKER*/': 'worker.js', '/*CAS*/': 'cas.js'}
+SCRIPTS = {'/*SOLVER*/': 'solver.js', '/*WASM*/': 'wasm.js', '/*GPU*/': 'gpu.js', '/*WORKER*/': 'worker.js', '/*CAS*/': 'cas.js'}
+# calcul rapide, mais en gardant le traitement exact des valeurs non finies
+CFLAGS = ('--target=wasm32 -O3 -msimd128 -ffast-math -fno-finite-math-only -Wall -Werror -nostdlib -Wl,--no-entry -Wl,--export=__heap_base '
+          '-Wl,--import-memory -Wl,--stack-first -Wl,--strip-all').split()
 FONTS = [('IBM Plex Sans', 'sans', 400), ('IBM Plex Sans', 'sans', 500), ('IBM Plex Sans', 'sans', 600),
          ('IBM Plex Mono', 'mono', 400), ('IBM Plex Mono', 'mono', 500)]
 
@@ -31,17 +37,39 @@ def fonts():
     return '\n'.join(out)
 
 
+def stamp():
+    """Section « source » ajoutée à la fin de noyau.wasm : elle dit de quel noyau.c il vient."""
+    body = b'\x06source' + hashlib.sha256(read('noyau.c').encode()).digest()
+    return bytes([0, len(body)]) + body
+
+
+def compile_kernel():
+    out = ROOT / 'noyau.wasm'
+    subprocess.run(['clang', *CFLAGS, '-o', str(out), str(ROOT / 'noyau.c')], check=True)
+    out.write_bytes(out.read_bytes() + stamp())
+    print(f'noyau.wasm compilé ({out.stat().st_size} octets)')
+
+
+def kernel():
+    data = (ROOT / 'noyau.wasm').read_bytes()
+    if not data.endswith(stamp()):
+        sys.exit('noyau.wasm ne correspond pas à noyau.c : lancer python3 build.py --noyau')
+    return base64.b64encode(data).decode()
+
+
 def build():
     html = put(read('index.src.html'), '/*FONTS*/', fonts())
     for marker, name in SCRIPTS.items():
         js = read(name)
         assert '</script' not in js, f'{name} contient une balise de fin de script'
         html = put(html, marker, js)
-    return html
+    return put(html, '/*NOYAU*/', kernel())
 
 
 if __name__ == '__main__':
     target = ROOT / 'index.html'
+    if '--noyau' in sys.argv:
+        compile_kernel()
     html = build()
     if '--check' in sys.argv:
         ok = target.exists() and target.read_text(encoding='utf-8') == html
