@@ -1,0 +1,26 @@
+<!DOCTYPE html><meta charset="utf-8"><title>Comparaison GPU / processeur</title>
+<script src="../solver.js"></script><script src="../gpu.js"></script>
+<script>
+// Fait tourner le même montage sur les deux moteurs et renvoie les écarts (voir gpu.py).
+window.compare = async (cfg, comps, steps) => {
+  comps = comps.map((c, i) => ({ id: i + 1, name: 'c' + i, ...c }));
+  const copy = (o) => JSON.parse(JSON.stringify(o));
+  const cpu = new Solver(copy(cfg), copy(comps)), gpu = await GpuSolver.create(copy(cfg), copy(comps));
+  const messages = gpu.shaderInfo ? (await gpu.shaderInfo).messages.map(m => `${m.type} l.${m.lineNum} : ${m.message}`) : [];
+  const run = async (n) => { cpu.run(n); for (let k = 0; k < n; k += 50) await gpu.runAsync(50); };
+  await run(steps / 2);
+  // modification en cours de route : le dernier composant disparaît puis revient
+  cpu.setComponents(comps.slice(0, -1)); gpu.setComponents(comps.slice(0, -1)); await run(100);
+  cpu.setComponents(comps); gpu.setComponents(comps); await run(steps / 2);
+  let du = 0, dT = 0, dTmax = 0;      // écarts rapportés à la vitesse de référence et au plus grand ΔT
+  for (let i = 0; i < cpu.N; i++) {
+    if (cpu.type[i]) continue;
+    du = Math.max(du, Math.hypot(cpu.ux[i] - gpu.ux[i], cpu.uy[i] - gpu.uy[i]));
+    dT = Math.max(dT, Math.abs(cpu.T[i] - gpu.T[i])); dTmax = Math.max(dTmax, Math.abs(cpu.T[i] - cfg.Tamb));
+  }
+  const side = (s) => ({ step: s.step, Q: s.fans.map(f => s.fanReport(f).Q), P: s.exch.map(e => e.P), Tm: s.exch.map(e => e.Tm), W: s.walls.map(w => w.P) });
+  const r = { messages, du: du / cpu.ulat, dT: dT / dTmax, cpu: side(cpu), gpu: side(gpu) };
+  gpu.destroy();
+  return r;
+};
+</script>

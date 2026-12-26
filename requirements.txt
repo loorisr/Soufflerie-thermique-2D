@@ -1,2 +1,2 @@
-# Uniquement pour la comparaison GPU/processeur (tests/cmp.py)
+# Uniquement pour les tests dans le navigateur (tests/gpu.py et tests/ui.py)
 playwright==1.66.1

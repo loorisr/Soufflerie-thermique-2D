@@ -1,10 +1,11 @@
 // ===== Portage WebGPU du solveur (mêmes équations que solver.js) =====
+const ST_SIZE = 145 * 16, ACC_LEN = 112;   // octets de st, entrées de acc (voir le shader)
 const WGSL = /* wgsl */`
 struct Params {
   N: u32, nx: u32, nf: u32, ne: u32,
   tau0: f32, taug0: f32, gb: f32, cs2x: f32,
   ramp: f32, peCell: f32, sE: f32, sEps: f32,
-  gb2: f32, pad0: f32, pad1: f32, pad2: f32,
+  gb2: f32, nw: u32, condW: f32, stWall: f32,
 };
 @group(0) @binding(0) var<uniform> P: Params;
 // fg : populations f (0..8) puis g (9..13), en double tampon
@@ -12,15 +13,19 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> B: array<f32>;
 @group(0) @binding(3) var<storage, read_write> mac: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> nb: array<i32>;
-// cell : [drag, hk, hT, hq], [sponge, Tw, -, -], [type, zone, fan, reset]
+// cell : [drag, hk, hT, hq], [sponge, Tw, paroi, -], [type, zone, fan, reset]
 @group(0) @binding(5) var<storage, read> cell: array<vec4<f32>>;
-// st : fanCfg 0..31 (2 par ventilateur), fanState 32..47, exState 48..63
+// st (vec4) :
+//   0..31    ventilateurs, réglages (2 par ventilateur) : [dx, dy, 1/n, Ki], [consigne, échelle, -, -]
+//   32..47   ventilateurs, état : [F, vitesse mesurée, -, -]
+//   48..63   échangeurs, état : [puissance lissée, θ moyen, -, -]
+//   64..79   échangeurs, réglages : [échelle puissance, échelle θ, 1/n, -]
+//   80..143  parois à T imposée : [puissance lissée, échelle, -, -]
+//   144      [numéro du pas, -, -, -]
+// acc : sommes entières atomiques ; ventilateurs 0..15, puissance 16..31, θ 32..47, parois 48..111.
+// Les échelles sont calculées par composant pour utiliser toute la plage des entiers 32 bits.
 @group(0) @binding(6) var<storage, read_write> st: array<vec4<f32>>;
-@group(0) @binding(7) var<storage, read_write> acc: array<atomic<i32>, 48>;
-
-const FAN_SCALE: f32 = 100000.0;
-const HEAT_SCALE: f32 = 20000.0;
-const T_SCALE: f32 = 100.0;
+@group(0) @binding(7) var<storage, read_write> acc: array<atomic<i32>, 112>;
 
 var<private> CX: array<f32, 9> = array<f32, 9>(0.0, 1.0, 0.0, -1.0, 0.0, 1.0, -1.0, -1.0, 1.0);
 var<private> CY: array<f32, 9> = array<f32, 9>(0.0, 0.0, 1.0, 0.0, -1.0, 1.0, 1.0, -1.0, -1.0);
@@ -61,7 +66,14 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (v == -1) { g[k] = A[(9u + OPP[k]) * N + idx]; }
     else {
       let s = u32(-3 - v);
-      g[k] = -A[(9u + OPP[k]) * N + idx] + 2.0 * W5[k] * cell[3u * s + 1u].y;
+      let out = A[(9u + OPP[k]) * N + idx];
+      let cw = cell[3u * s + 1u];
+      if (P.condW >= 0.0) { g[k] = out + (P.condW + P.stWall * sqrt(u0sq)) * (cw.y - thc); }
+      else { g[k] = -out + 2.0 * W5[k] * cw.y; }
+      if (cw.z >= 0.0) {
+        let w = u32(cw.z);
+        atomicAdd(&acc[48u + w], i32(round((g[k] - out) * st[80u + w].y)));
+      }
     }
   }
   // moments MRT
@@ -95,7 +107,7 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
   var uy = (my + 0.5 * Fy) / rho;
   let C = c0.x;
   if (C > 0.0) {
-    let s = 0.5 * C * sqrt(ux * ux + uy * uy) + 0.002;
+    let s = 0.5 * (sqrt(1.0 + 2.0 * C * sqrt(ux * ux + uy * uy)) - 1.0);
     ux = ux / (1.0 + s); uy = uy / (1.0 + s);
     Fx -= 2.0 * rho * s * ux; Fy -= 2.0 * rho * s * uy;
   }
@@ -103,7 +115,7 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (um0 > 0.3) { ux *= 0.3 / um0; uy *= 0.3 / um0; }
   let um = min(um0, 0.3);
   if (fq >= 0) {
-    atomicAdd(&acc[u32(fq)], i32(round((ux * fd.x + uy * fd.y) * FAN_SCALE)));
+    atomicAdd(&acc[u32(fq)], i32(round((ux * fd.x + uy * fd.y) * st[2u * u32(fq) + 1u].y)));
   }
   let usq = ux * ux + uy * uy;
   let eEq = -2.0 * drho + 3.0 * rho * usq;
@@ -143,8 +155,8 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
   let z = ci.y;
   if (z >= 0) {
     if (c0.y > 0.0) { src = c0.y * (c0.z - th); } else { src = c0.w; }
-    atomicAdd(&acc[16u + u32(z)], i32(round(src * HEAT_SCALE)));
-    atomicAdd(&acc[32u + u32(z)], i32(round(th * T_SCALE)));
+    atomicAdd(&acc[16u + u32(z)], i32(round(src * st[64u + u32(z)].x)));
+    atomicAdd(&acc[32u + u32(z)], i32(round(th * st[64u + u32(z)].y)));
   }
   let tg = max(P.taug0 + (tau - P.tau0) / 0.85, 0.5 + 3.0 * um / P.peCell);
   let og = 1.0 / tg;
@@ -155,33 +167,41 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
   mac[idx] = vec4<f32>(rho, ux, uy, th + src);
 }
 
-@compute @workgroup_size(32)
+@compute @workgroup_size(96)
 fn control(@builtin(local_invocation_id) lid: vec3<u32>) {
   let t = lid.x;
-  let stepc = st[63].x;
+  let stepc = st[144].x;
   let ramp = min(1.0, stepc / 3000.0);
   if (t < 16u) {
     if (t < P.nf) {
       let c0 = st[2u * t]; let c1 = st[2u * t + 1u];
-      let meas = f32(atomicExchange(&acc[t], 0)) / FAN_SCALE * c0.z;
+      let meas = f32(atomicExchange(&acc[t], 0)) / c1.y * c0.z;
       var s = st[32u + t];
       s.x = clamp(s.x + c0.w * (ramp * c1.x - meas), -0.02, 0.02);
       s.y = meas;
       st[32u + t] = s;
     }
-  } else {
+  } else if (t < 32u) {
     let e = t - 16u;
     if (e < P.ne) {
-      let v = f32(atomicExchange(&acc[16u + e], 0)) / HEAT_SCALE;
-      let tt = f32(atomicExchange(&acc[32u + e], 0)) / T_SCALE;
+      let c = st[64u + e];
+      let v = f32(atomicExchange(&acc[16u + e], 0)) / c.x;
+      let tt = f32(atomicExchange(&acc[32u + e], 0)) / c.y;
       var s = st[48u + e];
       s.x = s.x * 0.98 + v * 0.02;
-      s.y = tt * s.z;
+      s.y = tt * c.z;
       st[48u + e] = s;
     }
+  } else {
+    let w = t - 32u;
+    if (w < P.nw) {
+      var s = st[80u + w];
+      s.x = s.x * 0.98 + f32(atomicExchange(&acc[48u + w], 0)) / s.y * 0.02;
+      st[80u + w] = s;
+    }
   }
-  workgroupBarrier();
-  if (t == 31u) { st[63].x = stepc + 1.0; }
+  storageBarrier();
+  if (t == 95u) { st[144].x = stepc + 1.0; }
 }
 
 @compute @workgroup_size(64)
@@ -223,10 +243,10 @@ class GpuSolver extends Solver {
       mac: mk(4 * N * 4, S),
       nb: mk(9 * N * 4, S),
       cell: mk(12 * N * 4, S),
-      st: mk(64 * 16, S),
-      acc: mk(48 * 4, S),
+      st: mk(ST_SIZE, S),
+      acc: mk(ACC_LEN * 4, S),
       readMac: mk(4 * N * 4, B.MAP_READ | B.COPY_DST),
-      readStat: mk(64 * 16, B.MAP_READ | B.COPY_DST),
+      readStat: mk(ST_SIZE, B.MAP_READ | B.COPY_DST),
     };
     const mod = dev.createShaderModule({ code: WGSL });
     this.shaderInfo = mod.getCompilationInfo ? mod.getCompilationInfo() : null;
@@ -262,6 +282,7 @@ class GpuSolver extends Solver {
   // super.setComponents est appelé par le constructeur avant l'init GPU
   setComponents(comps) {
     super.setComponents(comps);
+    this.gen = (this.gen || 0) + 1;
     if (this.dev) this.uploadAll(false);
   }
 
@@ -272,16 +293,28 @@ class GpuSolver extends Solver {
     for (let i = 0; i < N; i++) {
       const o = 12 * i;
       cf[o] = this.drag[i]; cf[o + 1] = this.hk[i]; cf[o + 2] = this.hT[i]; cf[o + 3] = this.hq[i];
-      cf[o + 4] = this.sponge[i]; cf[o + 5] = this.Tw[i];
+      cf[o + 4] = this.sponge[i]; cf[o + 5] = this.Tw[i]; cf[o + 6] = this.wall[i];
       cf[o + 8] = this.type[i]; cf[o + 9] = this.zone[i]; cf[o + 10] = this.fan[i]; cf[o + 11] = first ? 1 : this.reset[i];
     }
     q.writeBuffer(b.cell, 0, cf);
-    const ss = new Float32Array(256);
+    // échelles des sommes entières : la somme sur le composant reste sous 2^30 pour des écarts de 500 K
+    const M = 2 ** 30, kP = this.powerScale(), DT = 500;
+    const ss = new Float32Array(ST_SIZE / 4);
     this.fans.forEach((fn, i) => { ss[4 * (32 + i)] = fn.F; ss[4 * (32 + i) + 1] = fn.meas; });
-    this.exch.forEach((e, i) => { ss[4 * (48 + i)] = e.Plat || 0; ss[4 * (48 + i) + 2] = 1 / Math.max(1, e.n); });
-    ss[4 * 63] = this.step;
+    this.exch.forEach((e, i) => {
+      const n = Math.max(1, e.n), c = e.comp;
+      const src = c.mode === 'T' ? e.k * (Math.abs(c.Tc - this.cfg.Tamb) + DT)
+        : Math.abs(c.P) / kP / n;
+      ss[4 * (48 + i)] = e.P / kP; ss[4 * (48 + i) + 1] = e.Tm - this.cfg.Tamb;
+      ss[4 * (64 + i)] = M / Math.max(1e-6, n * src); ss[4 * (64 + i) + 1] = M / (n * DT); ss[4 * (64 + i) + 2] = 1 / n;
+    });
+    this.walls.forEach((w, i) => {
+      ss[4 * (80 + i)] = w.P / kP;
+      ss[4 * (80 + i) + 1] = M / (Math.max(1, w.links) * (Math.abs(w.comp.T - this.cfg.Tamb) + DT) / 3);
+    });
+    ss[4 * 144] = this.step;
     q.writeBuffer(b.st, 0, ss);
-    q.writeBuffer(b.acc, 0, new Int32Array(48));
+    q.writeBuffer(b.acc, 0, new Int32Array(ACC_LEN));
     this.writeFanCfg();
     this.writeParams();
     // remise à zéro des cellules redevenues fluides (dans les deux tampons)
@@ -299,7 +332,7 @@ class GpuSolver extends Solver {
     const fc = new Float32Array(128);
     this.fans.forEach((fn, i) => {
       fc[8 * i] = fn.dx; fc[8 * i + 1] = fn.dy; fc[8 * i + 2] = 1 / Math.max(1, fn.n); fc[8 * i + 3] = this.fanKi(fn);
-      fc[8 * i + 4] = this.fanTargetLat(fn); fc[8 * i + 5] = fn.thick;
+      fc[8 * i + 4] = this.fanTargetLat(fn); fc[8 * i + 5] = 2 ** 30 / (Math.max(1, fn.n) * 0.3);
     });
     this.dev.queue.writeBuffer(this.bufs.st, 0, fc);
   }
@@ -308,7 +341,7 @@ class GpuSolver extends Solver {
     const buf = new ArrayBuffer(64), u = new Uint32Array(buf), f = new Float32Array(buf);
     u[0] = this.N; u[1] = this.nx; u[2] = this.fans.length; u[3] = this.exch.length;
     f[4] = this.tau0; f[5] = this.taug0; f[6] = this.gb; f[7] = 18 * Math.SQRT2 * CS * CS;
-    f[8] = this.ramp(); f[9] = PE_CELL; f[10] = S_E; f[11] = S_EPS; f[12] = this.gb2;
+    f[8] = this.ramp(); f[9] = PE_CELL; f[10] = S_E; f[11] = S_EPS; f[12] = this.gb2; u[13] = this.walls.length; f[14] = this.condW; f[15] = ST_WALL;
     this.dev.queue.writeBuffer(this.bufs.params, 0, buf);
   }
 
@@ -316,7 +349,7 @@ class GpuSolver extends Solver {
   async runAsync(n) {
     if (this.busy || this.lost) return false;
     this.busy = true;
-    const dev = this.dev, b = this.bufs, N = this.N;
+    const dev = this.dev, b = this.bufs, N = this.N, gen = this.gen;
     this.writeParams();
     this.writeFanCfg();
     const enc = dev.createCommandEncoder();
@@ -332,7 +365,7 @@ class GpuSolver extends Solver {
     }
     pass.end();
     enc.copyBufferToBuffer(b.mac, 0, b.readMac, 0, 16 * N);
-    enc.copyBufferToBuffer(b.st, 0, b.readStat, 0, 1024);
+    enc.copyBufferToBuffer(b.st, 0, b.readStat, 0, ST_SIZE);
     dev.queue.submit([enc.finish()]);
     this.step += n;
     try {
@@ -347,14 +380,17 @@ class GpuSolver extends Solver {
     }
     b.readMac.unmap();
     const st = new Float32Array(b.readStat.getMappedRange());
-    const kP = this.fl.rho * this.fl.cp * this.dx * this.dx * this.cfg.depth / this.dt;
-    this.fans.forEach((fn, i) => { fn.F = st[4 * (32 + i)]; fn.meas = st[4 * (32 + i) + 1]; });
-    this.exch.forEach((e, i) => { e.Plat = st[4 * (48 + i)]; e.P = e.Plat * kP; e.Tm = st[4 * (48 + i) + 1] + Ta; });
+    const kP = this.powerScale();
+    if (gen === this.gen) {      // composants inchangés depuis l'envoi : les indices correspondent encore
+      this.fans.forEach((fn, i) => { fn.F = st[4 * (32 + i)]; fn.meas = st[4 * (32 + i) + 1]; });
+      this.exch.forEach((e, i) => { e.P = st[4 * (48 + i)] * kP; e.Tm = st[4 * (48 + i) + 1] + Ta; });
+      this.walls.forEach((w, i) => { w.P = st[4 * (80 + i)] * kP; });
+    }
     b.readStat.unmap();
     this.busy = false;
     return true;
   }
 
   run(n) { return this.runAsync(n); }
-  destroy() { try { Object.values(this.bufs).flat().forEach(x => x.destroy()); this.dev.destroy(); } catch (e) {} }
+  destroy() { this.destroyed = true; try { Object.values(this.bufs).flat().forEach(x => x.destroy()); this.dev.destroy(); } catch (e) {} }
 }

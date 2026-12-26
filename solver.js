@@ -1,6 +1,7 @@
 // ===== Solveur LBM thermique 2D — D2Q9 MRT (écoulement) + D2Q5 BGK (température, diffusivité adaptée au Péclet de maille) =====
 // Boussinesq, LES Smagorinsky, zones poreuses avec source de chaleur (échangeurs),
 // zones de force asservies au débit (ventilateurs).
+// Parois à T imposée : puissance cédée au fluide, comptée exactement sur les liens paroi/fluide.
 // Stockage : f~ = f - w (écart au repos) et θ = T - Tamb, en simple précision (identique au GPU).
 
 const FLUIDS = {
@@ -30,9 +31,15 @@ const MM = [
 const MNORM = [9, 36, 36, 6, 12, 6, 12, 4, 4];
 const S_E = 1.19, S_EPS = 1.4;   // taux de relaxation des moments non hydrodynamiques
 const CS = 0.16, PRT = 0.85;     // Smagorinsky, Prandtl turbulent
-const TAU_MIN = 0.503, TAUG_MIN = 0.503;
+const TAU_MIN = 0.5003;          // viscosité minimale stable (le modèle LES en rajoute là où il en faut)
+const TAUG_MIN = 0.503;
 const PE_CELL = 6;               // Péclet de maille max. : la diffusivité thermique n'est relevée que là où l'écoulement est rapide
-const MAXF = 16, MAXE = 16;
+// Loi de paroi thermique (paroi à T imposée) : conduction dans la demi-maille avec la diffusivité réelle du fluide, plus
+// un terme turbulent ∝ vitesse (nombre de Stanton). La diffusion ajoutée au calcul n'y entre pas : elle multipliait
+// par 5 à 10 la puissance d'un radiateur. Quand la diffusivité réelle est grande sur le réseau, la couche limite est
+// résolue et le rebond classique suffit.
+const ST_WALL = 0.006, COND_MAX = 1 / 6;
+const MAXF = 16, MAXE = 16, MAXW = 64;   // ventilateurs, échangeurs, parois à T imposée suivis
 
 const DIRS = { droite: [1, 0], gauche: [-1, 0], haut: [0, 1], bas: [0, -1] };
 
@@ -60,9 +67,10 @@ class Solver {
     this.hq = new Float32Array(N);
     this.zone = new Int32Array(N).fill(-1);
     this.fan = new Int32Array(N).fill(-1);
+    this.wall = new Int32Array(N).fill(-1);          // indice de la paroi à T imposée (bilan de puissance)
     this.reset = new Uint32Array(N);                 // cellules à réinitialiser (GPU)
     this.step = 0;
-    this.fans = []; this.exch = [];
+    this.fans = []; this.exch = []; this.walls = [];
     this.setScales(comps);
     this.setComponents(comps);
   }
@@ -74,7 +82,7 @@ class Solver {
       if (c.type === 'fan') {
         const d = DIRS[c.dir];
         const wperp = d[0] !== 0 ? c.h : c.w;
-        U = Math.max(U, (c.Q / 3600) / cfg.depth / Math.max(wperp, dx));
+        U = Math.max(U, Math.abs(c.Q / 3600) / cfg.depth / Math.max(wperp, dx));
       }
       if (c.type === 'exchanger') dTmax = Math.max(dTmax, c.mode === 'T' ? Math.abs(c.Tc - cfg.Tamb) : 15);
       if (c.type === 'solid' && c.fixedT) dTmax = Math.max(dTmax, Math.abs(c.T - cfg.Tamb));
@@ -93,6 +101,7 @@ class Solver {
     this.tauPhys = 0.5 + 3 * nul;
     this.tau0 = Math.max(this.tauPhys, TAU_MIN);
     this.taug0 = Math.max(0.5 + 3 * all, TAUG_MIN);
+    this.condW = 2 * all <= COND_MAX ? 2 * all : -1;      // conductance de la demi-maille ; −1 : rebond classique
     this.nuEff = (this.tau0 - 0.5) / 3 * dx * dx / this.dt;
     this.alphaEff = (this.taug0 - 0.5) / 3 * dx * dx / this.dt;
     this.gb = cfg.gravity ? 9.81 * b1 * this.dt * this.dt / dx : 0;
@@ -102,55 +111,64 @@ class Solver {
   setComponents(comps) {
     const { nx, ny, N, dx, cfg, fl } = this;
     const prev = this.type.slice();
-    const prevFans = this.fans;
-    this.type.fill(0); this.drag.fill(0); this.hk.fill(0); this.hq.fill(0); this.hT.fill(0);
-    this.zone.fill(-1); this.fan.fill(-1); this.reset.fill(0);
-    this.exch = []; this.fans = [];
+    const prevFans = this.fans, prevExch = this.exch, prevWalls = this.walls;
+    this.type.fill(0); this.drag.fill(0); this.hk.fill(0); this.hq.fill(0); this.hT.fill(0); this.Tw.fill(0);
+    this.zone.fill(-1); this.fan.fill(-1); this.wall.fill(-1); this.reset.fill(0);
+    this.exch = []; this.fans = []; this.walls = [];
+    // cellules dont le centre est dans le rectangle ; ni, nj : nombre de colonnes et de lignes
     const cells = (c) => {
-      const out = [];
+      const out = [], cols = new Set(), rows = new Set();
       const i0 = Math.max(0, Math.floor(c.x / dx)), i1 = Math.min(nx - 1, Math.ceil((c.x + c.w) / dx));
       const j0 = Math.max(0, Math.floor(c.y / dx)), j1 = Math.min(ny - 1, Math.ceil((c.y + c.h) / dx));
       for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
         const x = (i + 0.5) * dx, y = (j + 0.5) * dx;
-        if (x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h) out.push(j * nx + i);
+        if (x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h) { out.push(j * nx + i); cols.add(i); rows.add(j); }
       }
-      return out;
+      return { list: out, ni: cols.size, nj: rows.size };
     };
+    // les parois d'abord : elles l'emportent sur les échangeurs et les ventilateurs
+    for (const c of comps) {
+      if (c.type !== 'solid') continue;
+      const old = prevWalls.find(w => w.comp.id === c.id);
+      const id = c.fixedT && this.walls.length < MAXW ? this.walls.length : -1;
+      if (id >= 0) this.walls.push({ comp: c, P: old ? old.P : 0, links: 0 });
+      for (const i of cells(c).list) {
+        this.type[i] = c.fixedT ? 2 : 1; this.Tw[i] = c.fixedT ? c.T - cfg.Tamb : 0; this.wall[i] = id;
+      }
+    }
+    // un ventilateur garde toute sa section : une cellule bouchée compte pour un débit nul
     for (const c of comps) {
       if (c.type !== 'fan' || this.fans.length >= MAXF) continue;
       const id = this.fans.length;
       const d = DIRS[c.dir];
-      const cl = cells(c);
-      const thick = Math.max(1, Math.round((d[0] !== 0 ? c.w : c.h) / dx));
-      const wperp = d[0] !== 0 ? c.h : c.w;
+      const cl = cells(c), horiz = d[0] !== 0;
+      const wperp = horiz ? c.h : c.w;
       const old = prevFans.find(f => f.comp.id === c.id);
-      this.fans.push({ comp: c, dx: d[0], dy: d[1], cells: cl, n: cl.length, thick, wperp,
+      this.fans.push({ comp: c, dx: d[0], dy: d[1], n: cl.list.length, thick: Math.max(1, horiz ? cl.ni : cl.nj), wperp,
         F: old ? old.F : 0, meas: old ? old.meas : 0 });
-      for (const i of cl) this.fan[i] = id;
+      for (const i of cl.list) if (this.type[i] === 0) this.fan[i] = id;
     }
+    // échangeurs : le dernier posé l'emporte ; ils peuvent recouvrir un ventilateur
     for (const c of comps) {
       if (c.type !== 'exchanger' || this.exch.length >= MAXE) continue;
       const id = this.exch.length;
       const cl = cells(c);
-      const e = Math.max(dx, Math.min(c.w, c.h));
-      const C2 = c.dp / (e * fl.rho * Math.max(0.01, c.vnom) ** 2);
-      const area = cl.length * dx * dx;
-      let k = 0, q = 0;
-      if (c.mode === 'T') k = 1 - Math.exp(-c.ha / (fl.rho * fl.cp) * this.dt);
-      else q = (c.P / cfg.depth) / Math.max(area, 1e-9) / (fl.rho * fl.cp) * this.dt;
-      this.exch.push({ comp: c, cells: cl, n: cl.length, P: 0, Tm: cfg.Tamb });
-      for (const i of cl) {
-        this.zone[i] = id; this.drag[i] = C2 * dx;
-        this.hk[i] = k; this.hT[i] = c.Tc - cfg.Tamb; this.hq[i] = q;
-        this.fan[i] = -1;
+      // Δp ∝ v² calée sur l'épaisseur réellement maillée (direction la plus mince)
+      const e = Math.max(1, c.w <= c.h ? cl.ni : cl.nj) * dx;
+      const C2 = Math.max(0, c.dp) / (e * fl.rho * Math.max(0.01, c.vnom) ** 2);
+      const k = c.mode === 'T' ? 1 - Math.exp(-Math.max(0, c.ha) / (fl.rho * fl.cp) * this.dt) : 0;
+      const old = prevExch.find(x => x.comp.id === c.id);
+      this.exch.push({ comp: c, k, n: 0, P: old ? old.P : 0, Tm: old ? old.Tm : cfg.Tamb });
+      for (const i of cl.list) {
+        if (this.type[i] !== 0) continue;
+        this.zone[i] = id; this.drag[i] = C2 * dx; this.hk[i] = k; this.hT[i] = c.Tc - cfg.Tamb;
       }
     }
-    for (const c of comps) {
-      if (c.type !== 'solid') continue;
-      for (const i of cells(c)) {
-        this.type[i] = c.fixedT ? 2 : 1; this.Tw[i] = c.fixedT ? c.T - cfg.Tamb : 0;
-        this.zone[i] = -1; this.fan[i] = -1; this.drag[i] = 0; this.hk[i] = 0; this.hq[i] = 0;
-      }
+    // puissance imposée : répartie sur les cellules qui restent à l'échangeur
+    for (let i = 0; i < N; i++) if (this.zone[i] >= 0) this.exch[this.zone[i]].n++;
+    for (let i = 0; i < N; i++) {
+      const e = this.zone[i] >= 0 ? this.exch[this.zone[i]] : null;
+      if (e && e.comp.mode !== 'T') this.hq[i] = e.comp.P / cfg.depth / (e.n * dx * dx) / (fl.rho * fl.cp) * this.dt;
     }
     for (let i = 0; i < N; i++) {
       if (this.type[i] === 0 && prev[i] !== 0) { this.initCell(i); this.reset[i] = 1; }
@@ -173,6 +191,7 @@ class Solver {
   buildNeighbors() {
     const { nx, ny, N, type, nb } = this;
     const s = this.cfg.sides;
+    for (const w of this.walls) w.links = 0;
     const Ls = Math.max(6, Math.round(Math.min(nx, ny) * 0.08));
     for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
       const idx = j * nx + i;
@@ -189,6 +208,7 @@ class Solver {
         } else {
           const sidx = sj * nx + si;
           v = type[sidx] === 0 ? sidx : (type[sidx] === 2 ? -3 - sidx : -1);
+          if (v <= -3 && k < 5 && type[idx] === 0 && this.wall[sidx] >= 0) this.walls[this.wall[sidx]].links++;
         }
         nb[k * N + idx] = v;
       }
@@ -212,17 +232,17 @@ class Solver {
   run(n) { for (let s = 0; s < n; s++) this.stepOnce(); this.sync(); }
 
   stepOnce() {
-    const { N, nb, type, drag, hk, hT, hq, zone, fan, Tw, sponge } = this;
+    const { N, nb, type, drag, hk, hT, hq, zone, fan, wall, Tw, sponge } = this;
     const fA = this.f0, fB = this.f1, gA = this.g0, gB = this.g1;
     const rhoA = this.rho, uxA = this.ux, uyA = this.uy, thA = this.th;
-    const tau0 = this.tau0, taug0 = this.taug0, gb = this.gb, gb2 = this.gb2;
+    const tau0 = this.tau0, taug0 = this.taug0, condW = this.condW, gb = this.gb, gb2 = this.gb2;
     const Cs2x = 18 * Math.SQRT2 * CS * CS;
-    const fans = this.fans, exch = this.exch;
+    const fans = this.fans, exch = this.exch, walls = this.walls;
     const ramp = this.ramp();
-    const nf = fans.length, ne = exch.length;
+    const nf = fans.length, ne = exch.length, nw = walls.length;
     const fanF = new Float64Array(nf), fdx = new Float64Array(nf), fdy = new Float64Array(nf);
     for (let q = 0; q < nf; q++) { fanF[q] = fans[q].F; fdx[q] = fans[q].dx; fdy[q] = fans[q].dy; }
-    const fanAcc = new Float64Array(nf), exAcc = new Float64Array(ne), exT = new Float64Array(ne);
+    const fanAcc = new Float64Array(nf), exAcc = new Float64Array(ne), exT = new Float64Array(ne), wAcc = new Float64Array(nw);
     const f = new Float64Array(9), g = new Float64Array(5), m = new Float64Array(9);
 
     for (let idx = 0; idx < N; idx++) {
@@ -245,7 +265,11 @@ class Solver {
           const tin = cu > 0 ? 0 : thc;
           g[k] = W5[k] * tin * (1 + 3 * cu);
         } else if (v === -1) g[k] = gA[OPP[k] * N + idx];
-        else g[k] = -gA[OPP[k] * N + idx] + 2 * W5[k] * Tw[-3 - v];
+        else {
+          const out = gA[OPP[k] * N + idx], w = wall[-3 - v];
+          g[k] = condW >= 0 ? out + (condW + ST_WALL * Math.sqrt(u0sq)) * (Tw[-3 - v] - thc) : -out + 2 * W5[k] * Tw[-3 - v];
+          if (w >= 0) wAcc[w] += g[k] - out;           // chaleur entrée moins chaleur sortie par ce lien
+        }
       }
       // moments
       {
@@ -268,7 +292,8 @@ class Solver {
       let ux = (mx + 0.5 * Fx) / rho, uy = (my + 0.5 * Fy) / rho;
       const C = drag[idx];
       if (C > 0) {
-        const s = 0.5 * C * Math.sqrt(ux * ux + uy * uy) + 0.002;
+        // solution exacte de u (1 + C |u| / 2) = u*
+        const s = 0.5 * (Math.sqrt(1 + 2 * C * Math.sqrt(ux * ux + uy * uy)) - 1);
         ux /= (1 + s); uy /= (1 + s);
         Fx -= 2 * rho * s * ux; Fy -= 2 * rho * s * uy;
       }
@@ -314,7 +339,7 @@ class Solver {
         fB[7 * N + idx] = d - a3 - a4 - a5 - a6 + a8;
         fB[8 * N + idx] = d + a3 + a4 - a5 - a6 - a8;
       }
-      // thermique TRT
+      // thermique
       let src = 0;
       const z = zone[idx];
       if (z >= 0) {
@@ -337,13 +362,17 @@ class Solver {
       const target = ramp * this.fanTargetLat(fn);
       fn.F = Math.max(-0.02, Math.min(0.02, fn.F + this.fanKi(fn) * (target - fn.meas)));
     }
-    const kP = this.fl.rho * this.fl.cp * this.dx * this.dx * this.cfg.depth / this.dt;
+    const kP = this.powerScale();
     for (let z = 0; z < ne; z++) {
       const e = exch[z];
       e.P = e.P * 0.98 + exAcc[z] * kP * 0.02;
       e.Tm = exT[z] / Math.max(1, e.n) + this.cfg.Tamb;
     }
+    for (let w = 0; w < nw; w++) walls[w].P = walls[w].P * 0.98 + wAcc[w] * kP * 0.02;
   }
+
+  // W par unité de θ cumulée sur les cellules en un pas
+  powerScale() { return this.fl.rho * this.fl.cp * this.dx * this.dx * this.cfg.depth / this.dt; }
 
   // met à jour T réel pour l'affichage
   sync() { const Ta = this.cfg.Tamb; for (let i = 0; i < this.N; i++) if (this.type[i] === 0) this.T[i] = this.th[i] + Ta; }
@@ -354,4 +383,4 @@ class Solver {
   simTime() { return this.step * this.dt; }
 }
 
-if (typeof module !== 'undefined') module.exports = { Solver, FLUIDS, DIRS };
+if (typeof module !== 'undefined') module.exports = { Solver, FLUIDS, DIRS, MAXF, MAXE, MAXW };
