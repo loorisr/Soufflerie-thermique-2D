@@ -1,14 +1,27 @@
 # Soufflerie thermique 2D
 
+**[Essayer en ligne](https://loorisr.github.io/Soufflerie-thermique-2D/)**
+
 Simulateur CFD 2D didactique dans le navigateur.
 - Écoulement : Lattice Boltzmann D2Q9, collisionneur MRT (Lallemand & Luo) + LES Smagorinsky, forçage de Guo.
 - Thermique : D2Q5, Boussinesq ; diffusivité numérique relevée seulement là où le Péclet de maille dépasse 6.
-- Échangeurs : zone poreuse (Δp ∝ v²) + source de chaleur (T de batterie ou puissance imposée).
+  Échange aux parois à température imposée par une loi de paroi (conduction + terme de Stanton).
+- Échangeurs : zone poreuse (Δp ∝ v², dans le sens de la plus petite dimension) + source de chaleur (T de batterie ou puissance imposée).
+- Parois adiabatiques ou à température imposée ; la puissance qu'elles échangent est comptée exactement.
 - Ventilateurs : débit imposé par force asservie (régulateur intégral).
-- Moteur GPU (WebGPU, `gpu.js`) avec repli automatique sur le processeur (`solver.js`). Les deux donnent les mêmes résultats.
+- Moteur GPU (WebGPU, `gpu.js`) avec repli automatique sur le processeur (`solver.js`, dans un Web Worker). Les deux donnent les mêmes résultats.
 
 ## Utiliser
-Ouvrir `index.html` dans un navigateur récent (Chrome/Edge 113+, Safari 26+ pour WebGPU).
+Ouvrir `index.html` dans un navigateur récent (Chrome/Edge 113+, Safari 26+ pour WebGPU). Le fichier est autonome :
+il fonctionne hors ligne, polices comprises.
+
+- **Dessiner** : choisir Paroi, Échangeur ou Ventilateur, puis tracer un rectangle. `Suppr` efface le composant
+  sélectionné, `Ctrl+Z` et `Ctrl+Maj+Z` annulent et rétablissent, `Échap` revient à la sélection.
+- **Résultats** : débits, Δp, puissance des échangeurs et des parois à température imposée, chaleur nette reçue.
+  « Stabilisé » veut dire que la moyenne n'a pas bougé de plus de 2 % (et que les fluctuations restent sous ±10 %)
+  pendant le temps de traverser cinq fois le domaine à la vitesse de référence.
+- **Menu Fichier** : enregistrer ou ouvrir un montage (JSON), copier un lien qui contient tout le montage,
+  exporter l'image (PNG) ou les courbes (CSV, séparateur « ; » et virgule décimale).
 
 ## Cas exemples
 Menu « Cas » en haut de l'interface :
@@ -40,17 +53,33 @@ Menu « Cas » en haut de l'interface :
 ## Fichiers
 - `solver.js` : noyau processeur (aussi utilisable sous Node).
 - `gpu.js` : noyau WebGPU (shaders WGSL), même interface que `solver.js`.
-- `index.src.html` : interface, avec les marqueurs `/*SOLVER*/` et `/*GPU*/`.
-- `build.py` : régénère `index.html` (`python3 build.py`).
-- `tests/` : essais Node (`npm test`), vérification de stabilité de tous les cas exemples
-  (`npm run test:presets`, ou `node tests/presets.js rb` pour un seul cas) et comparaison GPU/processeur
-  (`npm run serve`, puis `python3 tests/cmp.py`).
+- `worker.js` : exécution de `solver.js` dans un Web Worker, avec repli sur le fil principal.
+- `cas.js` : enregistrement, lien de partage et vérification des montages.
+- `fonts/` : IBM Plex Sans et Mono (licence SIL OFL 1.1), intégrées dans `index.html`.
+- `index.src.html` : interface, avec les marqueurs `/*SOLVER*/`, `/*GPU*/`, `/*WORKER*/`, `/*CAS*/` et `/*FONTS*/`.
+- `build.py` : régénère `index.html` (`python3 build.py`) ; à relancer après chaque modification des sources.
+
+## Tests
+| Commande | Vérifie | Durée |
+|---|---|---|
+| `npm test` | physique (cavité de De Vahl Davis, conduction, bilan d'énergie, pertes de charge, débits), montages, `index.html` à jour | 30 s |
+| `npm run test:presets` | les 18 cas exemples : valeurs finies, températures bornées, débits atteints (`node tests/presets.js rb` pour un seul) | 4 min |
+| `npm run test:gpu` | mêmes champs et mêmes bilans sur le GPU et le processeur | 30 s |
+| `npm run test:ui` | l'interface dans Chromium | 30 s |
+
+Les deux dernières utilisent un GPU émulé par logiciel : aucune carte graphique n'est nécessaire.
 
 ## Dépendances
-Aucune pour utiliser le simulateur. Pour les tests : Node.js 24 ou plus récent ; pour la comparaison
-GPU/processeur, Playwright (`pip install -r requirements.txt && playwright install chromium`).
+Aucune pour utiliser le simulateur. Pour les tests : Node.js 24 ou plus récent ; pour `test:gpu` et `test:ui`,
+Playwright (`pip install -r requirements.txt && playwright install chromium`, ou `CHROMIUM=/chemin/vers/chrome`).
 
 ## Limites
-Fluide « Eau froide » : ρ = ρmax (1 − k (T − 4 °C)²), k = 8·10⁻⁶ K⁻², pour les phénomènes autour de 4 °C.
-Viscosité de base relevée au minimum stable du maillage : affiner la grille rapproche de la physique.
-Débits et puissances pour la profondeur réglée dans l'onglet Domaine. 2D : turbulence qualitative.
+- Fluide « Eau froide » : ρ = ρmax (1 − k (T − 4 °C)²), k = 8·10⁻⁶ K⁻², pour les phénomènes autour de 4 °C.
+- Viscosité de base relevée au minimum stable du maillage (au plus 4 fois celle du fluide dans les cas exemples,
+  sauf « Rue canyon ») : affiner la grille rapproche de la physique.
+- Débits et puissances pour la profondeur réglée dans l'onglet Domaine. 2D : turbulence qualitative.
+- Puissance des parois : à moins de 3 % des références en convection laminaire (cavité de De Vahl Davis, Ra ≤ 10⁶).
+  En convection turbulente, une loi de paroi donne un ordre de grandeur : de 0,5 à 0,9 fois les corrélations usuelles
+  selon le cas. Plus la grille est fine près des parois, meilleure est l'estimation.
+- La température peut dépasser localement celle des sources (défaut numérique), surtout dans « Rideau d'air de porte »,
+  où l'air de la zone froide descend jusqu'à une dizaine de degrés sous la consigne.

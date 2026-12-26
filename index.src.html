@@ -4,10 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Soufflerie thermique 2D</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
+/*FONTS*/
 /* Atelier technique : panneau d'instrument clair, accent cuivre (thermique), données en mono.
    Disposition : bandeau de commande, canevas de simulation à gauche, panneau latéral à onglets. */
 :root {
@@ -46,12 +44,24 @@ header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; pa
 header h1 { font-size: 16px; font-weight: 600; margin: 0; letter-spacing: .01em; }
 header h1 span { color: var(--muted); font-weight: 400; }
 .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-left: auto; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 .btn { border: 1px solid var(--line); background: var(--panel); padding: 6px 12px; border-radius: 6px; cursor: pointer; }
 .btn:hover { border-color: var(--muted); }
 .btn:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; min-width: 104px; }
 .btn.small { padding: 3px 8px; font-size: 13px; }
 .btn.danger { color: #b3261e; }
+.btn:disabled { opacity: .45; cursor: default; }
+.menu { position: relative; }
+.menu summary { list-style: none; user-select: none; }
+.menu summary::-webkit-details-marker { display: none; }
+.menu summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.menu > div { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; display: flex; flex-direction: column; min-width: 230px; padding: 4px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.18); }
+.menu button { border: 0; background: none; text-align: left; padding: 8px 10px; border-radius: 5px; cursor: pointer; }
+.menu button:hover, .menu button:focus-visible { background: var(--accent-soft); outline: none; }
+.toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: 90vw; padding: 8px 14px; border-radius: 6px; background: var(--ink); color: var(--panel); z-index: 10; }
+.toast:empty { display: none; }
 .main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
 .stage { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px; min-width: 0; min-height: 0; overflow: auto; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -92,7 +102,7 @@ h3 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
 .res .sub { font: 12px var(--font-mono); color: var(--muted); font-variant-numeric: tabular-nums; }
 .res canvas { width: 100%; height: 40px; display: block; margin-top: 6px; }
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font: 12px var(--font-mono); font-variant-numeric: tabular-nums; }
-.kv dt { color: var(--muted); } .kv dd { margin: 0; text-align: right; }
+.kv dt { color: var(--muted); } .kv dd { margin: 0; text-align: right; white-space: nowrap; }
 .warnbox { border: 1px solid var(--warn); color: var(--warn); border-radius: 6px; padding: 8px 10px; font-size: 12px; margin-bottom: 10px; display: none; }
 @media (max-width: 860px) {
   .main { grid-template-columns: 1fr; }
@@ -110,6 +120,7 @@ h3 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
     <div class="controls">
       <label for="preset" class="sr">Cas</label>
       <select id="preset" class="btn" aria-label="Charger un cas exemple">
+        <option value="" hidden>Montage personnel</option>
         <option value="pac">Pompe à chaleur, unité extérieure</option>
         <option value="piece">Radiateur dans une pièce</option>
         <option value="conduit">Conduit avec batterie chaude</option>
@@ -131,6 +142,17 @@ h3 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
       </select>
       <button class="btn primary" id="run" type="button">Démarrer</button>
       <button class="btn" id="reset" type="button">Réinitialiser</button>
+      <details class="menu" id="menu">
+        <summary class="btn">Fichier</summary>
+        <div>
+          <button id="mSave" type="button">Enregistrer le montage (JSON)</button>
+          <button id="mOpen" type="button">Ouvrir un montage…</button>
+          <button id="mLink" type="button">Copier un lien de partage</button>
+          <button id="mPng" type="button">Exporter l'image (PNG)</button>
+          <button id="mCsv" type="button">Exporter les courbes (CSV)</button>
+        </div>
+      </details>
+      <input type="file" id="fileOpen" accept=".json,application/json" hidden>
     </div>
   </header>
   <div class="main">
@@ -141,6 +163,9 @@ h3 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
         <button class="tool" data-tool="exchanger" aria-pressed="false" type="button"><i style="background:#c0392b"></i>Échangeur</button>
         <button class="tool" data-tool="fan" aria-pressed="false" type="button"><i style="background:#2e86c1"></i>Ventilateur</button>
         <button class="tool" data-tool="probe" aria-pressed="false" type="button">Sonde</button>
+        <span class="sep"></span>
+        <button class="btn small" id="undo" type="button" title="Annuler (Ctrl+Z)" disabled>Annuler</button>
+        <button class="btn small" id="redo" type="button" title="Rétablir (Ctrl+Maj+Z)" disabled>Rétablir</button>
         <span class="sep"></span>
         <div class="field-pick">
           <label for="field">Champ</label>
@@ -195,21 +220,26 @@ h3 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
             <div class="row"><label for="sHaut">Haut</label><select id="sHaut"><option value="paroi">Paroi</option><option value="ouvert">Ouvert</option></select></div>
             <div class="row"><label for="sBas">Bas</label><select id="sBas"><option value="paroi">Paroi</option><option value="ouvert">Ouvert</option></select></div>
           </div>
-          <p class="note">Un bord ouvert est à pression ambiante ; l'air qui entre est à la température ambiante.</p>
+          <p class="note">Un bord ouvert est à pression ambiante ; le fluide qui entre est à la température ambiante.</p>
         </div>
         <button class="btn primary" id="applyParams" type="button" style="margin-top:14px">Appliquer et réinitialiser</button>
         <div class="block">
           <h3>Numérique</h3>
           <dl class="kv" id="numinfo"></dl>
-          <p class="note">Le pas de temps est choisi pour que la vitesse de référence reste à Mach 0,12 sur le réseau. L'écoulement utilise un collisionneur MRT avec un modèle LES de Smagorinsky ; la viscosité de base est relevée au minimum stable du maillage. La diffusivité thermique n'est relevée que là où l'écoulement est rapide. Affiner la grille (GPU) rapproche les résultats de la physique ; les valeurs restent indicatives.</p>
+          <p class="note">Le pas de temps est choisi pour que la vitesse de référence reste à Mach 0,12 sur le réseau. L'écoulement utilise un collisionneur MRT avec un modèle LES de Smagorinsky ; la viscosité de base est relevée au minimum stable du maillage. La diffusivité thermique n'est relevée que là où l'écoulement est rapide, sans effet sur l'échange aux parois, qui suit une loi de paroi. Affiner la grille (GPU) rapproche les résultats de la physique ; les valeurs restent indicatives.</p>
         </div>
       </div>
     </aside>
   </div>
 </div>
-<script>
+<div class="toast" id="toast" role="status"></div>
+<script id="solver-src">
 /*SOLVER*/
+</script>
+<script>
 /*GPU*/
+/*WORKER*/
+/*CAS*/
 </script>
 <script>
 (() => {
@@ -268,8 +298,8 @@ const PRESETS = {
     cfg: { fluid: 'air', L: 4.0, H: 2.6, nx: 240, Tamb: 24, gravity: true, depth: 1,
       sides: { gauche: 'paroi', droite: 'paroi', bas: 'paroi', haut: 'paroi' } },
     comps: [
-      { type: 'solid', name: 'Baie (bâti)', x: 1.2, y: 0.0, w: 0.04, h: 2.0, fixedT: false, T: 20 },
-      { type: 'solid', name: 'Baie (bâti)', x: 2.16, y: 0.0, w: 0.04, h: 2.0, fixedT: false, T: 20 },
+      { type: 'solid', name: 'Baie (socle)', x: 1.2, y: 0.0, w: 1.0, h: 0.1, fixedT: false, T: 20 },
+      { type: 'solid', name: 'Baie (toit)', x: 1.2, y: 1.9, w: 1.0, h: 0.1, fixedT: false, T: 20 },
       { type: 'fan', name: 'Ventilateurs serveurs', x: 1.24, y: 0.1, w: 0.06, h: 1.8, dir: 'droite', Q: 900 },
       { type: 'exchanger', name: 'Serveurs', x: 1.5, y: 0.1, w: 0.4, h: 1.8, mode: 'P', Tc: 50, ha: 30000, P: 3000, dp: 15, vnom: 1 },
       { type: 'exchanger', name: 'Batterie froide', x: 3.7, y: 1.2, w: 0.25, h: 0.06, mode: 'T', Tc: 12, ha: 30000, P: -4000, dp: 40, vnom: 2 },
@@ -394,12 +424,15 @@ const DEF = {
 };
 const TYPE_LABEL = { solid: 'Paroi', exchanger: 'Échangeur', fan: 'Ventilateur' };
 
-let cfg, comps, solver, running = false, selected = null, nextId = 1;
-let engine = 'cpu', engineChoice = 'auto', gpuErr = '', batch = 40, building = false;
-const CPU_MAX_NX = 320;
+let cfg, comps, solver, running = false, selected = null, nextId = 1, preset = 'pac';
+let engine = 'cpu', engineChoice = 'auto', gpuErr = '', batch = 40;
+let building = false, buildSeq = 0, pendingComps = false, workerOk = true;
+const CPU_MAX_NX = 320, CPU_MAX_CELLS = 102400;
 let tool = 'select', field = 'T';
-let history = {};      // id -> [valeurs]
+let log = [];          // une ligne par relevé : { n: pas, t: temps, v: { id: valeur affichée }, c: { id: critère de stabilité } }
 let stepsPerSec = 0;
+let dirty = true, uiDirty = true;      // vue et panneaux à redessiner ; rien n'est recalculé en pause
+const invalidate = () => { dirty = true; };
 
 const $ = (id) => document.getElementById(id);
 const cv = $('cv'), ctx = cv.getContext('2d'), wrap = $('wrap');
@@ -427,38 +460,96 @@ const UNITS = { T: '°C', u: 'm/s', p: 'Pa', w: '1/s' };
 // ---------- construction ----------
 async function load(name) {
   const p = JSON.parse(JSON.stringify(PRESETS[name]));
-  cfg = p.cfg;
-  if (engineChoice !== 'cpu' && navigator.gpu) cfg.nx = Math.min(960, cfg.nx * 2);
-  comps = p.comps.map(c => ({ id: nextId++, ...c }));
-  selected = null;
-  await rebuild();
-  syncParamForm();
+  p.cfg.nxCpu = p.cfg.nx;      // grille prévue pour le processeur ; doublée pour le GPU
+  if (engineChoice !== 'cpu' && navigator.gpu) p.cfg.nx = Math.min(960, p.cfg.nx * 2);
+  await openCase(p, name);
 }
+// remplace tout le montage (cas exemple, fichier, lien)
+async function openCase(c, name) {
+  cfg = c.cfg; preset = name;
+  comps = c.comps.map(o => ({ ...o, id: nextId++ }));
+  comps.forEach(clampComp);
+  selected = null;
+  if (await rebuild()) { syncParamForm(); record(); }
+}
+// Grille du processeur : celle du cas exemple si elle existe, sinon bornée en largeur et en nombre de cellules.
+function cpuNx() {
+  const nx = cfg.nxCpu || Math.min(cfg.nx, CPU_MAX_NX);
+  return Math.max(32, Math.min(nx, Math.floor(Math.sqrt(CPU_MAX_CELLS * cfg.L / cfg.H))));
+}
+async function createCpu() {
+  if (workerOk && window.Worker) {
+    try { return await WorkerSolver.create(cfg, comps, $('solver-src').textContent); }
+    catch (e) { workerOk = false; }
+  }
+  return new MainThreadSolver(cfg, comps);
+}
+// Renvoie false si une reconstruction plus récente a pris le relais.
 async function rebuild() {
+  const seq = ++buildSeq;
   building = true;
-  if (solver && solver.destroy) solver.destroy();
-  let s = null;
-  engine = 'cpu';
-  if (engineChoice !== 'cpu' && navigator.gpu) {
-    try { s = await GpuSolver.create(cfg, comps); engine = 'gpu'; gpuErr = ''; }
+  if (solver) solver.destroy();
+  let s = null, eng = 'cpu';
+  if (engineChoice !== 'cpu') {
+    try { s = await GpuSolver.create(cfg, comps); eng = 'gpu'; gpuErr = ''; }
     catch (e) { gpuErr = e.message || String(e); }
-  } else if (!navigator.gpu) gpuErr = 'WebGPU non pris en charge par ce navigateur';
-  if (!s) { if (cfg.nx > CPU_MAX_NX) cfg.nx = CPU_MAX_NX; s = new Solver(cfg, comps); }
-  solver = s; batch = 40;
+    if (seq !== buildSeq) { if (s) s.destroy(); return false; }
+  }
+  if (!s) {
+    cfg.nx = cpuNx();
+    s = await createCpu();
+    if (seq !== buildSeq) { s.destroy(); return false; }
+  }
+  solver = s; engine = eng; batch = eng === 'gpu' ? 40 : 10;
   building = false;
+  if (pendingComps) { pendingComps = false; solver.setComponents(comps); }
   off.width = solver.nx; off.height = solver.ny;
   img = octx.createImageData(solver.nx, solver.ny);
-  history = {};
+  log = []; stepAcc = 0; stepsPerSec = 0; stepT0 = performance.now();
   range = null;
   initParticles();
   resize();
   renderLists();
   updateNumInfo();
+  uiDirty = true;
+  pump();
+  return true;
 }
+// à appeler après chaque modification faite par l'utilisateur
 function componentsChanged() {
-  solver.setComponents(comps);
-  renderLists();
+  applyComponents();
+  record();
 }
+function applyComponents() {
+  if (building) pendingComps = true; else solver.setComponents(comps);
+  renderLists();
+  dirty = uiDirty = true;
+}
+
+// ---------- annuler / rétablir ----------
+let undoStack = [], redoStack = [], current = null;
+const snapshot = () => JSON.stringify({ preset, cfg, comps });
+function record() {
+  const s = snapshot();
+  if (s === current) return;
+  if (current) { undoStack.push(current); if (undoStack.length > 100) undoStack.shift(); redoStack = []; }
+  current = s;
+  updateUndo();
+}
+async function travel(from, to) {
+  if (!from.length || building) return;
+  const before = JSON.stringify(cfg);
+  to.push(current); current = from.pop();
+  const s = JSON.parse(current);
+  ({ preset, cfg, comps } = s);
+  if (!comps.some(c => c.id === selected)) selected = null;
+  drag = null;
+  updateUndo();
+  if (JSON.stringify(cfg) === before) applyComponents(); else await rebuild();
+  syncParamForm();
+}
+const undo = () => travel(undoStack, redoStack), redo = () => travel(redoStack, undoStack);
+function updateUndo() { $('undo').disabled = !undoStack.length; $('redo').disabled = !redoStack.length; }
 
 // ---------- géométrie écran ----------
 function resize() {
@@ -467,9 +558,10 @@ function resize() {
   wrap.style.height = h + 'px';
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
-  draw();
+  draw();      // tout de suite : changer la taille efface le canevas
 }
-new ResizeObserver(() => resize()).observe(wrap);
+new ResizeObserver(() => { if (cfg) resize(); }).observe(wrap);
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', invalidate);
 const sx = () => cv.width / cfg.L;
 const toPx = (x, y) => [x * sx(), cv.height - y * sx()];
 function toPhys(ev) {
@@ -533,7 +625,7 @@ function computeField(k) {
   return out;
 }
 function draw() {
-  if (!solver) return;
+  if (!solver || building) return;
   const s = solver, nx = s.nx, ny = s.ny, N = s.N;
   const val = computeField(field);
   let lo = Infinity, hi = -Infinity;
@@ -543,7 +635,10 @@ function draw() {
   if (field === 'T') { lo = Math.min(lo, cfg.Tamb - 0.5); hi = Math.max(hi, cfg.Tamb + 0.5); }
   if (field === 'u') { lo = 0; hi = Math.max(hi, 0.01); }
   if (!range || range.k !== field) range = { k: field, lo, hi };
-  else { range.lo += (lo - range.lo) * 0.15; range.hi += (hi - range.hi) * 0.15; }
+  else {
+    range.lo += (lo - range.lo) * 0.15; range.hi += (hi - range.hi) * 0.15;
+    if (Math.abs(lo - range.lo) + Math.abs(hi - range.hi) > 0.005 * (hi - lo)) dirty = true;      // échelle encore en mouvement
+  }
   const L = LUTS[field], d = img.data, a = range.lo, b = range.hi, inv = 255 / Math.max(1e-9, b - a);
   // température : blanc = ambiante, échelles séparées côté froid et côté chaud
   const isT = field === 'T', Ta = cfg.Tamb, invC = 127.5 / Math.max(1e-6, Ta - a), invH = 127.5 / Math.max(1e-6, b - Ta);
@@ -641,7 +736,6 @@ function drawComponents() {
     ctx.strokeRect(x0, y0, x1 - x0, y1 - y0); ctx.restore();
   }
 }
-const cssCache = {};
 function getCss(v) { return getComputedStyle(document.documentElement).getPropertyValue(v).trim() || '#b4531f'; }
 function drawLegend() {
   const lc = $('legend'), g = lc.getContext('2d'), L = LUTS[field];
@@ -657,50 +751,66 @@ function fmt(v, k) {
 const nf = (v, d = 0) => v.toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d });
 
 // ---------- boucle ----------
-let lastUi = 0, frame = 0, stepAcc = 0, stepT0 = performance.now();
-function loop() {
-  if (running && !building && solver) {
-    if (engine === 'gpu') {
-      if (!solver.busy) {
-        const n = batch, t0 = performance.now(), sv = solver;
-        sv.runAsync(n).then((ok) => {
-          if (sv !== solver) return;
-          if (!ok) { if (sv.lost) { gpuErr = 'Le GPU a été perdu ; passage au processeur.'; engineChoice = 'cpu'; rebuild(); } return; }
-          const el = performance.now() - t0;
-          stepAcc += n;
-          if ($('optParticles').checked) advectParticles(n);
-          sampleHistory();
-          batch = Math.max(10, Math.min(4000, Math.round(batch * Math.min(1.5, Math.max(0.6, 30 / Math.max(1, el))))));
-        });
-      }
-    } else {
-      const t0 = performance.now();
-      let n = 0;
-      while (performance.now() - t0 < 22) { solver.run(2); n += 2; }
-      stepAcc += n;
-      if ($('optParticles').checked) advectParticles(n);
-      sampleHistory();
+let lastUi = 0, stepAcc = 0, stepT0 = performance.now();
+// Calcul : les lots s'enchaînent sans attendre l'affichage, sur le GPU comme dans le Web Worker.
+let pumping = false;
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  while (running && !building && !document.hidden) {
+    const sv = solver, n = batch, t0 = performance.now();
+    const ok = await sv.runAsync(n);
+    if (sv !== solver || sv.destroyed) continue;      // solveur remplacé entre-temps : ce n'est pas une panne
+    if (!ok) {
+      if (engine === 'gpu') { gpuErr = 'Le GPU a été perdu ; passage au processeur.'; engineChoice = 'cpu'; } else workerOk = false;
+      if (await rebuild()) syncParamForm();
+      continue;
     }
+    const el = performance.now() - t0;
+    stepAcc += n;
+    if ($('optParticles').checked) advectParticles(n);
+    sampleHistory();
+    batch = Math.max(engine === 'gpu' ? 10 : 1, Math.min(4000, Math.round(batch * Math.min(1.5, Math.max(0.6, 30 / Math.max(1, el))))));
+    dirty = uiDirty = true;
   }
+  pumping = false;
+}
+document.addEventListener('visibilitychange', () => { stepAcc = 0; stepT0 = performance.now(); pump(); });
+function loop() {
   const now = performance.now();
-  if (now - stepT0 > 1000) { stepsPerSec = stepAcc * 1000 / (now - stepT0); stepAcc = 0; stepT0 = now; }
-  if (!building) draw();
-  if (!building && now - lastUi > 250) { updateResults(); updateStatus(); lastUi = now; }
+  if (running && now - stepT0 > 1000) { stepsPerSec = stepAcc * 1000 / (now - stepT0); stepAcc = 0; stepT0 = now; }
+  if (!building && dirty) { dirty = false; draw(); }
+  if (!building && uiDirty && now - lastUi > 250) { uiDirty = false; updateResults(); updateStatus(); lastUi = now; }
   requestAnimationFrame(loop);
 }
-let lastSample = 0;
+// Durée d'observation : le temps de traverser cinq fois le domaine à la vitesse de référence.
+const settleSteps = () => 5 * Math.max(solver.nx, solver.ny) / solver.ulat;
 function sampleHistory() {
-  if (solver.step - lastSample < 100) return;
-  lastSample = solver.step;
-  for (const f of solver.fans) push(f.comp.id, solver.fanReport(f).Q);
-  for (const e of solver.exch) push(e.comp.id, e.P);
+  const s = solver, last = log[log.length - 1];
+  if (last && s.step - last.n < settleSteps() / 60) return;
+  const row = { n: s.step, t: s.simTime(), v: {}, c: {}, x: {} };
+  for (const f of s.fans) { const q = s.fanReport(f), id = f.comp.id; row.v[id] = row.c[id] = q.Q; row.x[id] = q.dp; }
+  // puissance imposée : elle est constante par construction, c'est la température qui dit si le régime est établi
+  for (const e of s.exch) { const id = e.comp.id; row.v[id] = e.P; row.c[id] = e.comp.mode === 'T' ? e.P : e.Tm - cfg.Tamb; row.x[id] = e.Tm; }
+  for (const w of s.walls) row.v[w.comp.id] = row.c[w.comp.id] = w.P;
+  log.push(row);
+  if (log.length > 6000) log.splice(0, 1000);
 }
-function push(id, v) { const h = history[id] || (history[id] = []); h.push(v); if (h.length > 300) h.shift(); }
+// null : pas encore de relevé ; vrai si la moyenne ne bouge plus (2 %) et si les fluctuations restent sous 10 %
 function settled(id) {
-  const h = history[id]; if (!h || h.length < 40) return null;
-  const a = h[h.length - 1], b = h[h.length - 31];
-  let m = 0; for (let i = h.length - 30; i < h.length; i++) m = Math.max(m, Math.abs(h[i] - a));
-  return m <= Math.max(0.02 * Math.abs(a), 1e-3) && Math.abs(a - b) <= Math.max(0.02 * Math.abs(a), 1e-3);
+  const from = solver.step - settleSteps();
+  const h = [];
+  let covered = false;
+  for (let i = log.length - 1; i >= 0 && !covered; i--) {
+    if (!(id in log[i].c)) break;
+    h.push(log[i].c[id]);
+    covered = log[i].n <= from;
+  }
+  if (h.length < 2) return null;
+  if (!covered || h.length < 6) return false;
+  const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length, half = h.length >> 1;
+  const a = mean(h.slice(0, half)), b = mean(h.slice(half)), ref = Math.max(Math.abs(a), 0.05);
+  return Math.abs(a - b) <= 0.02 * ref && Math.max(...h) - Math.min(...h) <= 0.2 * ref;
 }
 
 // ---------- panneaux ----------
@@ -711,26 +821,52 @@ function updateStatus() {
   const eng = engine === 'gpu' ? '<span class="pill good">GPU · WebGPU</span>' : `<span class="pill warn" title="${esc(gpuErr)}">Processeur</span>`;
   $('status').innerHTML = eng + `<span>t = ${nf(t, 2)} s</span><span>${nf(stepsPerSec)} pas/s</span><span>×${ratio >= 0.1 ? nf(ratio, 2) : nf(ratio, 3)} temps réel</span><span>grille ${s.nx}×${s.ny}</span>` + (running ? '' : '<span class="pill warn">en pause</span>');
 }
+// puissance en W ou kW, avec son signe
+function fmtP(w) {
+  const a = Math.abs(w), sign = a < 0.005 ? '' : w > 0 ? '+' : '−';
+  return a >= 1000 ? `${sign}${nf(a / 1000, 2)} kW` : `${sign}${nf(a, a >= 100 ? 0 : a >= 10 ? 1 : 2)} W`;
+}
+const fluidName = () => cfg.fluid === 'air' ? "l'air" : "l'eau";
+const pill = (st) => st === true ? '<span class="pill good">stabilisé</span>' : st === false ? '<span class="pill warn">en évolution</span>' : '';
+// Parois à T imposée, regroupées quand elles ont le même nom et la même température (tubes, ailettes…)
+function wallRows() {
+  const g = new Map();
+  for (const w of solver.walls) {
+    const key = w.comp.name + '|' + w.comp.T, o = g.get(key) || { name: w.comp.name, T: w.comp.T, n: 0, P: 0 };
+    o.n++; o.P += w.P; g.set(key, o);
+  }
+  return [...g.values()];
+}
 function updateResults() {
   const s = solver, box = $('results');
   let html = '';
   const warns = [];
+  const count = (type) => comps.filter(c => c.type === type).length;
+  if (count('fan') > MAXF) warns.push(`Seuls les ${MAXF} premiers ventilateurs sont simulés.`);
+  if (count('exchanger') > MAXE) warns.push(`Seuls les ${MAXE} premiers échangeurs sont simulés.`);
   for (const f of s.fans) {
-    const r = s.fanReport(f), c = f.comp, st = settled(c.id);
-    if (s.fanTargetLat(f) > 0.16) warns.push(`Le débit de « ${esc(c.name)} » est élevé pour le pas de temps actuel : cliquez sur Réinitialiser pour adapter le calcul.`);
+    const r = s.fanReport(f), c = f.comp;
+    if (Math.abs(s.fanTargetLat(f)) > 0.16) warns.push(`Le débit de « ${esc(c.name)} » est élevé pour le pas de temps actuel : cliquez sur Réinitialiser pour adapter le calcul.`);
     if (Math.abs(f.F) >= 0.0199) warns.push(`« ${esc(c.name)} » est en butée : le circuit est trop résistant pour atteindre ${nf(c.Q)} m³/h.`);
-    html += `<div class="res"><h3>${esc(c.name)} ${st === true ? '<span class="pill good">stabilisé</span>' : st === false ? '<span class="pill warn">en évolution</span>' : ''}</h3>
+    html += `<div class="res"><h3>${esc(c.name)} ${pill(settled(c.id))}</h3>
       <div class="big">${nf(r.Q)} m³/h</div>
       <div class="sub">consigne ${nf(c.Q)} m³/h · Δp ventilateur ${nf(r.dp, 1)} Pa</div>
       <canvas data-spark="${c.id}" width="300" height="40"></canvas></div>`;
   }
   for (const e of s.exch) {
-    const c = e.comp, st = settled(c.id);
-    const kw = e.P / 1000;
-    html += `<div class="res"><h3>${esc(c.name)} ${st === true ? '<span class="pill good">stabilisé</span>' : st === false ? '<span class="pill warn">en évolution</span>' : ''}</h3>
-      <div class="big">${kw >= 0 ? '+' : '−'}${nf(Math.abs(kw), 2)} kW</div>
-      <div class="sub">${kw >= 0 ? "chauffe l'air" : "refroidit l'air"} · T moyenne dans la batterie ${nf(e.Tm, 1)} °C</div>
+    const c = e.comp;
+    html += `<div class="res"><h3>${esc(c.name)} ${pill(settled(c.id))}</h3>
+      <div class="big">${fmtP(e.P)}</div>
+      <div class="sub">${e.P >= 0 ? 'chauffe' : 'refroidit'} ${fluidName()} · T moyenne dans la batterie ${nf(e.Tm, 1)} °C</div>
       <canvas data-spark="${c.id}" width="300" height="40"></canvas></div>`;
+  }
+  let net = 0;
+  for (const e of s.exch) net += e.P;
+  for (const w of s.walls) net += w.P;
+  if (s.walls.length) {
+    html += `<div class="res" id="wallres"><h3>Parois à température imposée</h3><dl class="kv">${wallRows().map(o =>
+      `<dt>${esc(o.name)}${o.n > 1 ? ' ×' + o.n : ''} (${nf(o.T)} °C)</dt><dd>${fmtP(o.P)}</dd>`).join('')}</dl>
+      <p class="note">Puissance cédée à ${fluidName()} (+) ou prise à ${fluidName()} (−). Ordre de grandeur : elle dépend de la finesse de la grille près des parois.${count('solid') && comps.filter(c => c.type === 'solid' && c.fixedT).length > MAXW ? ` Seules les ${MAXW} premières parois sont comptées.` : ''}</p></div>`;
   }
   let umax = 0, Tmin = Infinity, Tmax = -Infinity;
   for (let i = 0; i < s.N; i++) if (s.type[i] === 0) { umax = Math.max(umax, Math.hypot(s.ux[i], s.uy[i])); Tmin = Math.min(Tmin, s.T[i]); Tmax = Math.max(Tmax, s.T[i]); }
@@ -738,15 +874,16 @@ function updateResults() {
   html += `<div class="res"><h3>Domaine</h3><dl class="kv">
     <dt>Vitesse max.</dt><dd>${nf(umax * s.cu, 2)} m/s</dd>
     <dt>T min / max</dt><dd>${nf(Tmin, 1)} / ${nf(Tmax, 1)} °C</dd>
+    ${s.exch.length || s.walls.length ? `<dt>Chaleur nette reçue</dt><dd>${fmtP(net)}</dd>` : ''}
     <dt>Temps simulé</dt><dd>${nf(s.simTime(), 2)} s</dd></dl>
     <p class="note">Puissances et débits sont donnés pour la profondeur de ${nf(cfg.depth, 2)} m.</p></div>`;
-  if (!s.fans.length && !s.exch.length) html = `<p class="note">Ajoutez un ventilateur ou un échangeur pour voir son bilan ici.</p>` + html;
+  if (!s.fans.length && !s.exch.length && !s.walls.length) html = `<p class="note">Ajoutez un ventilateur, un échangeur ou une paroi à température imposée pour voir son bilan ici.</p>` + html;
   box.innerHTML = html;
   box.querySelectorAll('canvas[data-spark]').forEach(drawSpark);
   const w = $('warn'); w.style.display = warns.length ? 'block' : 'none'; w.innerHTML = warns.join('<br>');
 }
 function drawSpark(c) {
-  const h = history[c.dataset.spark] || [], g = c.getContext('2d');
+  const id = c.dataset.spark, h = log.slice(-300).filter(o => id in o.v).map(o => o.v[id]), g = c.getContext('2d');
   g.clearRect(0, 0, c.width, c.height);
   if (h.length < 2) return;
   let lo = Math.min(...h), hi = Math.max(...h); if (hi - lo < 1e-6) { hi += 1; lo -= 1; }
@@ -770,10 +907,10 @@ function renderLists() {
   });
   renderProps();
 }
-function select(id) { selected = id; renderLists(); showTab('comp'); }
+function select(id) { selected = id; renderLists(); showTab('comp'); invalidate(); }
 
-function num(id, label, val, step, unit) {
-  return `<div class="row"><label for="${id}">${label}${unit ? ' (' + unit + ')' : ''}</label><input id="${id}" type="number" step="${step}" value="${val}"></div>`;
+function num(id, label, val, step, unit, min) {
+  return `<div class="row"><label for="${id}">${label}${unit ? ' (' + unit + ')' : ''}</label><input id="${id}" type="number" step="${step}" value="${val}"${min === undefined ? '' : ` min="${min}"`}></div>`;
 }
 function renderProps() {
   const box = $('props');
@@ -787,30 +924,37 @@ function renderProps() {
   if (c.type === 'solid') {
     h += `<div class="block"><label class="check"><input type="checkbox" id="fFixed" ${c.fixedT ? 'checked' : ''}> Température imposée</label>
       <div class="grid2" style="margin-top:8px">${num('fT', 'Température', c.T, 1, '°C')}</div>
-      <p class="note">Sans température imposée, la paroi est adiabatique.</p></div>`;
+      <p class="note">Sans température imposée, la paroi est adiabatique. Avec, la puissance échangée est donnée dans Résultats.</p></div>`;
   } else if (c.type === 'exchanger') {
     h += `<div class="block"><h3>Échange thermique</h3><div class="grid2">
       <div class="row" style="grid-column:1/-1"><label for="fMode">Mode</label><select id="fMode"><option value="T" ${c.mode === 'T' ? 'selected' : ''}>Température de batterie imposée</option><option value="P" ${c.mode === 'P' ? 'selected' : ''}>Puissance imposée</option></select></div>
-      ${c.mode === 'T' ? num('fTc', 'T batterie', c.Tc, 1, '°C') + num('fHa', 'h·a', c.ha, 1000, 'W/m³K') : num('fP', 'Puissance (+ chauffe, − refroidit)', c.P, 100, 'W')}
-      </div><p class="note">${c.mode === 'T' ? 'L\'air tend vers la température de batterie, d\'autant plus vite que h·a (coefficient d\'échange × surface d\'ailettes par m³) est grand.' : 'La puissance est répartie uniformément dans la batterie, pour la profondeur du domaine.'}</p></div>
-      <div class="block"><h3>Perte de charge</h3><div class="grid2">${num('fDp', 'Δp nominale', c.dp, 5, 'Pa')}${num('fV', 'à la vitesse', c.vnom, 0.1, 'm/s')}</div>
-      <p class="note">Zone poreuse : Δp ∝ v², calée sur ce point de fonctionnement.</p></div>`;
+      ${c.mode === 'T' ? num('fTc', 'T batterie', c.Tc, 1, '°C') + num('fHa', 'h·a', c.ha, 1000, 'W/m³K', 0) : num('fP', 'Puissance (+ chauffe, − refroidit)', c.P, 100, 'W')}
+      </div><p class="note">${c.mode === 'T' ? 'Le fluide tend vers la température de batterie, d\'autant plus vite que h·a (coefficient d\'échange × surface d\'ailettes par m³) est grand.' : 'La puissance est répartie uniformément dans la batterie, pour la profondeur du domaine.'}</p></div>
+      <div class="block"><h3>Perte de charge</h3><div class="grid2">${num('fDp', 'Δp nominale', c.dp, 5, 'Pa', 0)}${num('fV', 'à la vitesse', c.vnom, 0.1, 'm/s', 0.01)}</div>
+      <p class="note">Zone poreuse : Δp ∝ v², calée sur ce point de fonctionnement pour un passage dans le sens de la plus petite dimension.</p></div>`;
   } else if (c.type === 'fan') {
     h += `<div class="block"><h3>Débit imposé</h3><div class="grid2">${num('fQ', 'Débit', c.Q, 50, 'm³/h')}
       <div class="row"><label for="fDir">Sens</label><select id="fDir">${Object.keys(DIRS).map(d => `<option value="${d}" ${c.dir === d ? 'selected' : ''}>${d}</option>`).join('')}</select></div></div>
-      <p class="note">Une force asservie (régulateur intégral) pousse l'air jusqu'au débit visé ; le Δp fourni par le ventilateur est affiché dans les résultats.</p></div>`;
+      <p class="note">Une force asservie (régulateur intégral) pousse le fluide jusqu'au débit visé ; le Δp fourni par le ventilateur est affiché dans les résultats.</p></div>`;
   }
   h += `<div style="display:flex;gap:8px;margin-top:14px"><button class="btn small" id="fDup" type="button">Dupliquer</button><button class="btn small danger" id="fDel" type="button">Supprimer</button></div>`;
   box.innerHTML = h;
-  const bind = (id, key, conv = parseFloat) => { const el = $(id); if (!el) return; el.addEventListener('change', () => { const v = conv(el.value); if (typeof v === 'number' && !isFinite(v)) return; c[key] = v; if (['x', 'y', 'w', 'h'].includes(key)) clampComp(c); componentsChanged(); }); };
+  const atLeast = (m) => (v) => Math.max(m, parseFloat(v));
+  const bind = (id, key, conv = parseFloat) => { const el = $(id); if (!el) return; el.addEventListener('change', () => { const v = conv(el.value); if (typeof v === 'number' && !isFinite(v)) return; c[key] = v; if (['x', 'y', 'w', 'h'].includes(key)) clampComp(c); componentsChanged(); el.value = c[key]; }); };
   bind('fName', 'name', String); bind('fX', 'x'); bind('fY', 'y'); bind('fW', 'w'); bind('fH', 'h');
-  bind('fT', 'T'); bind('fTc', 'Tc'); bind('fHa', 'ha'); bind('fP', 'P'); bind('fDp', 'dp'); bind('fV', 'vnom'); bind('fQ', 'Q'); bind('fDir', 'dir', String); bind('fMode', 'mode', String);
+  bind('fT', 'T'); bind('fTc', 'Tc'); bind('fHa', 'ha', atLeast(0)); bind('fP', 'P'); bind('fDp', 'dp', atLeast(0)); bind('fV', 'vnom', atLeast(0.01)); bind('fQ', 'Q'); bind('fDir', 'dir', String); bind('fMode', 'mode', String);
   const fx = $('fFixed'); if (fx) fx.addEventListener('change', () => { c.fixedT = fx.checked; componentsChanged(); });
-  $('fDel').addEventListener('click', () => { comps = comps.filter(o => o.id !== c.id); selected = null; delete history[c.id]; componentsChanged(); });
+  $('fDel').addEventListener('click', removeSelected);
   $('fDup').addEventListener('click', () => { const n = { ...c, id: nextId++, name: c.name + ' (copie)', x: c.x + c.w + 0.02 }; clampComp(n); comps.push(n); selected = n.id; componentsChanged(); });
 }
+function removeSelected() {
+  if (!comps.some(c => c.id === selected)) return;
+  comps = comps.filter(c => c.id !== selected);
+  selected = null; drag = null;
+  componentsChanged();
+}
 function clampComp(c) {
-  const m = solver.dx;
+  const m = cfg.L / cfg.nx;
   c.w = Math.max(m, Math.min(c.w, cfg.L)); c.h = Math.max(m, Math.min(c.h, cfg.H));
   c.x = Math.max(0, Math.min(c.x, cfg.L - c.w)); c.y = Math.max(0, Math.min(c.y, cfg.H - c.h));
 }
@@ -838,6 +982,7 @@ cv.addEventListener('pointerdown', (ev) => {
     const c = hit(x, y);
     if (c) { if (selected !== c.id) select(c.id); drag = { mode: 'move', c, dx: x - c.x, dy: y - c.y }; }
     else { selected = null; renderLists(); }
+    invalidate();
     return;
   }
   drag = { mode: 'draw', x0: x, y0: y, x1: x, y1: y };
@@ -849,7 +994,7 @@ cv.addEventListener('pointermove', (ev) => {
   else if (drag.mode === 'draw') { drag.x1 = Math.max(0, Math.min(cfg.L, x)); drag.y1 = Math.max(0, Math.min(cfg.H, y)); }
   else if (drag.mode === 'move') { drag.c.x = x - drag.dx; drag.c.y = y - drag.dy; clampComp(drag.c); drag.moved = true; }
   else if (drag.mode === 'resize') { const c = drag.c; c.w = Math.max(solver.dx, x - drag.ox); const top = drag.oy; c.y = Math.min(y, top - solver.dx); c.h = top - c.y; clampComp(c); drag.moved = true; }
-  if (!running) draw();
+  invalidate();
 });
 function endDrag() {
   if (!drag) return;
@@ -866,6 +1011,7 @@ function endDrag() {
     }
   } else if ((drag.mode === 'move' || drag.mode === 'resize') && drag.moved) componentsChanged();
   drag = null;
+  invalidate();
 }
 cv.addEventListener('pointerup', endDrag);
 cv.addEventListener('pointercancel', endDrag);
@@ -875,7 +1021,7 @@ function probe(ev, hover) {
   const s = solver, i = Math.floor(x / s.dx), j = Math.floor(y / s.dx);
   if (i < 0 || j < 0 || i >= s.nx || j >= s.ny) return;
   const c = j * s.nx + i;
-  if (s.type[c] !== 0) { $('readout').textContent = `x ${nf(x, 2)} m · y ${nf(y, 2)} m · paroi${s.type[c] === 2 ? ' à ' + nf(s.Tw[c], 1) + ' °C' : ''}`; return; }
+  if (s.type[c] !== 0) { $('readout').textContent = `x ${nf(x, 2)} m · y ${nf(y, 2)} m · paroi${s.type[c] === 2 ? ' à ' + nf(s.T[c], 1) + ' °C' : ''}`; return; }
   $('readout').textContent = `x ${nf(x, 2)} m · y ${nf(y, 2)} m · T ${nf(s.T[c], 2)} °C · |u| ${nf(Math.hypot(s.ux[c], s.uy[c]) * s.cu, 3)} m/s · p ${nf((s.rho[c] - 1) / 3 * s.ps, 2)} Pa`;
 }
 
@@ -886,13 +1032,100 @@ function setTool(t) {
   cv.style.cursor = t === 'select' ? 'default' : 'crosshair';
 }
 document.querySelectorAll('.tool').forEach(b => b.addEventListener('click', () => setTool(b.dataset.tool)));
-$('field').addEventListener('change', (e) => { field = e.target.value; range = null; draw(); });
-$('optVectors').addEventListener('change', () => draw());
-$('optParticles').addEventListener('change', () => draw());
-$('run').addEventListener('click', () => { running = !running; $('run').textContent = running ? 'Pause' : 'Reprendre'; });
+$('field').addEventListener('change', (e) => { field = e.target.value; range = null; invalidate(); });
+$('optVectors').addEventListener('change', invalidate);
+$('optParticles').addEventListener('change', invalidate);
+$('run').addEventListener('click', () => {
+  running = !running; $('run').textContent = running ? 'Pause' : 'Reprendre';
+  stepsPerSec = 0; stepAcc = 0; stepT0 = performance.now(); uiDirty = true;
+  pump();
+});
 $('reset').addEventListener('click', () => { rebuild(); });
 $('pEngine').addEventListener('change', (e) => { engineChoice = e.target.value; });
 $('preset').addEventListener('change', (e) => { load(e.target.value); });
+$('undo').addEventListener('click', undo);
+$('redo').addEventListener('click', redo);
+document.addEventListener('keydown', (e) => {
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) && e.target.type !== 'checkbox') return;      // laisser l'édition du champ
+  const k = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
+  else if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); redo(); }
+  else if ((k === 'delete' || k === 'backspace') && selected !== null) { e.preventDefault(); removeSelected(); }
+  else if (k === 'escape') { $('menu').open = false; if (tool !== 'select') setTool('select'); drag = null; invalidate(); }
+});
+
+// ---------- fichier ----------
+const HOME = 'https://loorisr.github.io/Soufflerie-thermique-2D/';
+let toastTimer;
+function toast(msg) { $('toast').textContent = msg; clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('toast').textContent = ''; }, 5000); }
+function download(blob, ext) {
+  const a = document.createElement('a'), url = URL.createObjectURL(blob);
+  a.href = url; a.download = `soufflerie-${preset || 'montage'}${ext}`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+function exportPng() {
+  draw();
+  const k = cv.width / wrap.clientWidth, band = 54 * k, pad = 12 * k;
+  const c = document.createElement('canvas'), g = c.getContext('2d');
+  c.width = cv.width; c.height = cv.height + band;
+  g.fillStyle = getCss('--panel'); g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(cv, 0, 0);
+  const y = cv.height, bar = Math.min(220 * k, c.width * 0.35);
+  g.drawImage($('legend'), pad, y + 10 * k, bar, 10 * k);
+  g.fillStyle = getCss('--ink'); g.font = `${12 * k}px ${getCss('--font-mono')}`; g.textBaseline = 'alphabetic';
+  g.fillText($('legMin').textContent, pad, y + 38 * k);
+  g.textAlign = 'right'; g.fillText($('legMax').textContent, pad + bar, y + 38 * k); g.textAlign = 'left';
+  g.fillText($('legUnit').textContent, pad * 2 + bar, y + 19 * k);
+  const name = preset ? $('preset').selectedOptions[0].textContent + ' · ' : '';
+  g.fillStyle = getCss('--muted'); g.fillText(`${name}t = ${nf(solver.simTime(), 2)} s`, pad * 2 + bar, y + 38 * k);
+  c.toBlob((b) => download(b, '.png'), 'image/png');
+}
+// Séparateur « ; » et virgule décimale : s'ouvre directement dans un tableur en français.
+function exportCsv() {
+  if (!log.length) { toast('Aucune courbe pour l\'instant : démarrez le calcul.'); return; }
+  const ids = [...new Set(log.flatMap(o => Object.keys(o.v)))];
+  const cols = [['Temps (s)', (o) => o.t], ['Pas', (o) => o.n]];
+  for (const id of ids) {
+    const c = comps.find(o => String(o.id) === id), name = c ? c.name : 'Composant supprimé';
+    const label = ids.filter(i => (comps.find(o => String(o.id) === i) || {}).name === name).length > 1 ? `${name} #${id}` : name;
+    const fan = c && c.type === 'fan', exch = c && c.type === 'exchanger';
+    cols.push([`${label} (${fan ? 'm³/h' : 'W'})`, (o) => o.v[id]]);
+    if (fan || exch) cols.push([`${label}, ${fan ? 'Δp (Pa)' : 'T moyenne (°C)'}`, (o) => o.x[id]]);
+  }
+  const cell = (v) => v === undefined ? '' : String(+v.toPrecision(7)).replace('.', ',');
+  // un nom qui commence par = + - @ serait lu comme une formule par le tableur
+  const head = (t) => '"' + (/^[=+\-@]/.test(t) ? "'" : '') + t.replace(/"/g, '""') + '"';
+  const lines = [cols.map(c => head(c[0])).join(';'), ...log.map(o => cols.map(c => cell(c[1](o))).join(';'))];
+  download(new Blob(['\ufeff' + lines.join('\r\n') + '\r\n'], { type: 'text/csv' }), '.csv');
+}
+async function copyLink() {
+  const base = location.protocol === 'file:' ? HOME : location.href.split('#')[0];
+  const link = base + '#' + await encodeCase(packCase(cfg, comps));
+  try { await navigator.clipboard.writeText(link); toast('Lien copié : il contient tout le montage.'); }
+  catch (e) { window.prompt('Lien de partage :', link); }
+}
+async function openLink() {
+  try { await openCase(await decodeCase(location.hash), ''); return true; }
+  catch (e) { toast('Lien non ouvert : ' + e.message + '.'); return false; }
+}
+$('mSave').addEventListener('click', () => download(new Blob([JSON.stringify(packCase(cfg, comps), null, 2)], { type: 'application/json' }), '.json'));
+$('mOpen').addEventListener('click', () => $('fileOpen').click());
+$('mLink').addEventListener('click', copyLink);
+$('mPng').addEventListener('click', exportPng);
+$('mCsv').addEventListener('click', exportCsv);
+$('fileOpen').addEventListener('change', async (e) => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  try {
+    if (f.size > 1e6) throw new Error('fichier trop volumineux');
+    let data; try { data = JSON.parse(await f.text()); } catch (err) { throw new Error('ce n\'est pas du JSON'); }
+    await openCase(sanitizeCase(data), '');
+  } catch (err) { toast('Fichier non ouvert : ' + err.message + '.'); }
+});
+window.addEventListener('hashchange', () => { if (location.hash.startsWith('#m=')) openLink(); });
+$('menu').addEventListener('click', (e) => { if (e.target.closest('button')) $('menu').open = false; });
+document.addEventListener('pointerdown', (e) => { if (!$('menu').contains(e.target)) $('menu').open = false; });
 function showTab(name) {
   document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === name));
   document.querySelectorAll('.tabpanel').forEach(p => p.classList.toggle('on', p.id === 'tab-' + name));
@@ -900,6 +1133,7 @@ function showTab(name) {
 document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
 
 function syncParamForm() {
+  $('preset').value = preset;
   $('pFluid').value = cfg.fluid; $('pTamb').value = cfg.Tamb; $('pL').value = cfg.L; $('pH').value = cfg.H;
   $('pDepth').value = cfg.depth;
   if (![...$('pNx').options].some(o => o.value === String(cfg.nx))) { const o = document.createElement('option'); o.value = cfg.nx; o.textContent = cfg.nx + ' cellules'; $('pNx').appendChild(o); }
@@ -910,11 +1144,12 @@ $('applyParams').addEventListener('click', async () => {
   const g = (id) => parseFloat($(id).value);
   cfg.fluid = $('pFluid').value; cfg.Tamb = isFinite(g('pTamb')) ? g('pTamb') : cfg.Tamb;
   cfg.L = Math.max(0.05, g('pL') || cfg.L); cfg.H = Math.max(0.05, g('pH') || cfg.H); cfg.depth = Math.max(0.01, g('pDepth') || cfg.depth);
-  cfg.nx = parseInt($('pNx').value, 10); cfg.gravity = $('pGrav').checked;
+  const nx = parseInt($('pNx').value, 10);
+  if (nx !== cfg.nx) delete cfg.nxCpu;      // résolution choisie à la main : elle vaut aussi pour le processeur
+  cfg.nx = nx; cfg.gravity = $('pGrav').checked;
   cfg.sides = { gauche: $('sGauche').value, droite: $('sDroite').value, haut: $('sHaut').value, bas: $('sBas').value };
-  await rebuild();
-  comps.forEach(clampComp); componentsChanged();
-  syncParamForm();
+  comps.forEach(clampComp);
+  if (await rebuild()) { syncParamForm(); record(); }
 });
 function updateNumInfo() {
   const s = solver, fl = s.fl;
@@ -923,13 +1158,16 @@ function updateNumInfo() {
     <dt>Vitesse de référence</dt><dd>${nf(s.Uref, 2)} m/s</dd>
     <dt>Viscosité physique</dt><dd>${fl.nu.toExponential(2)} m²/s</dd>
     <dt>Viscosité de base du calcul</dt><dd>${s.nuEff.toExponential(2)} m²/s</dd>
-    <dt>Moteur</dt><dd>${engine === 'gpu' ? 'GPU (WebGPU)' : 'Processeur'}</dd>
+    <dt>Moteur</dt><dd>${engine === 'gpu' ? 'GPU (WebGPU)' : solver instanceof WorkerSolver ? 'Processeur (tâche de fond)' : 'Processeur'}</dd>
     <dt>Écoulement</dt><dd>MRT D2Q9 + LES</dd>
     <dt>Thermique</dt><dd>D2Q5, Péclet de maille ≤ 6</dd>`;
 }
 
 setTool('select');
-load('pac').then(() => { updateStatus(); updateResults(); requestAnimationFrame(loop); });
+(async () => {
+  if (!location.hash.startsWith('#m=') || !(await openLink())) await load('pac');
+  requestAnimationFrame(loop);
+})();
 })();
 </script>
 </body>
